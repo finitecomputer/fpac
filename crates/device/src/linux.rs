@@ -242,6 +242,7 @@ const LOOP_CTL_GET_FREE: libc::Ioctl = 0x4C82;
 const LOOP_CONFIGURE: libc::Ioctl = 0x4C0A;
 const LOOP_CLR_FD: libc::Ioctl = 0x4C01;
 const LOOP_GET_STATUS64: libc::Ioctl = 0x4C05;
+const LO_FLAGS_READ_ONLY: u32 = 1;
 const LO_FLAGS_AUTOCLEAR: u32 = 4;
 const LO_FLAGS_DIRECT_IO: u32 = 16;
 /// The loop device's block major.
@@ -292,7 +293,9 @@ impl Loop {
     /// Takes a free loop device and points it at `backing` with direct
     /// I/O and `BLOCK_BYTES` blocks. `make_node`: make /dev/loopN if this
     /// container's /dev lacks it.
-    pub fn attach(backing: &Path, make_node: bool) -> Result<Loop, DeviceError> {
+    /// `read_only`: the kernel writes nothing through it (`fpac mount
+    /// --read-only`).
+    pub fn attach(backing: &Path, make_node: bool, read_only: bool) -> Result<Loop, DeviceError> {
         let control = OpenOptions::new().read(true).write(true).custom_flags(libc::O_CLOEXEC).open("/dev/loop-control").map_err(os("open /dev/loop-control"))?;
         let file = OpenOptions::new().read(true).write(true).custom_flags(libc::O_CLOEXEC).open(backing).map_err(os(format!("open {}", backing.display())))?;
         for _ in 0..limits::LOOP_ATTACH_TRIES_MAX {
@@ -311,7 +314,7 @@ impl Loop {
             }
             let device = OpenOptions::new().read(true).write(true).custom_flags(libc::O_CLOEXEC).open(&path).map_err(os(format!("open {}", path.display())))?;
             let mut info = zero_info();
-            info.lo_flags = LO_FLAGS_DIRECT_IO | LO_FLAGS_AUTOCLEAR;
+            info.lo_flags = LO_FLAGS_DIRECT_IO | LO_FLAGS_AUTOCLEAR | if read_only { LO_FLAGS_READ_ONLY } else { 0 };
             let config = LoopConfig { fd: u32::try_from(file.as_raw_fd()).expect("small"), block_size: limits::BLOCK_BYTES, info, reserved: [0; 8] };
             // SAFETY: the ioctl reads a LoopConfig we own.
             let r = unsafe { libc::ioctl(device.as_raw_fd(), LOOP_CONFIGURE, &config as *const LoopConfig) };
@@ -395,6 +398,23 @@ pub fn mount_ext4(device: &Path, target: &Path) -> Result<(), DeviceError> {
         Ok(())
     } else {
         Err(last(format!("mount ext4 at {}", target.display())))
+    }
+}
+
+/// Mounts the ext4 on `device` (a read-only device) at `target` read-only:
+/// nothing is written to the device, so a disk read to check what it holds
+/// is left as it was (`fpac mount --read-only`). An ext4 whose journal
+/// needs replaying is refused (EROFS, the kernel's own rule for a
+/// read-only device): read without its journal, files could be missing or
+/// stale (Codex on v0.1.2).
+pub fn mount_ext4_read_only(device: &Path, target: &Path) -> Result<(), DeviceError> {
+    let (fstype, data) = (CString::new("ext4").unwrap(), CString::new("").unwrap());
+    // SAFETY: mount with valid C strings.
+    let r = unsafe { libc::mount(cstr(device).as_ptr(), cstr(target).as_ptr(), fstype.as_ptr(), libc::MS_NOATIME | libc::MS_RDONLY, data.as_ptr().cast()) };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(last(format!("mount ext4 read-only at {}", target.display())))
     }
 }
 

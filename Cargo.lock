@@ -192,7 +192,7 @@ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
 name = "fpac"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "fpac-device",
  "fpac-format",
@@ -205,7 +205,7 @@ dependencies = [
 
 [[package]]
 name = "fpac-bench"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "fpac-format",
  "fpac-remote",
@@ -220,7 +220,7 @@ dependencies = [
 
 [[package]]
 name = "fpac-device"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libc",
  "thiserror",
@@ -228,7 +228,7 @@ dependencies = [
 
 [[package]]
 name = "fpac-format"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aes-gcm-siv",
  "sha2",
@@ -237,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "fpac-probe"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aes-gcm-siv",
  "chacha20poly1305",
@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "fpac-remote"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "sha2",
  "thiserror",
@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "fpac-store"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "fpac-format",
  "fpac-remote",
@@ -268,7 +268,7 @@ dependencies = [
 
 [[package]]
 name = "fpac-testkit"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "fpac-remote",
  "fpac-store",

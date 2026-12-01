@@ -252,7 +252,7 @@ pub fn run(check_only: bool, dir: &str) -> Value {
     let file_ok = mount.as_ref().and_then(|m| s.step("fuse: the file is there", || std::fs::metadata(m.path()).map(|md| ((), json!({ "size": md.len() }))).map_err(|e| e.to_string())));
     let lo = file_ok.and_then(|_| {
         let p = mount.as_ref().unwrap().path();
-        s.step("loop: attach over the FUSE file, direct I/O, 4 KiB blocks", || Loop::attach(&p, true).map(|l| {
+        s.step("loop: attach over the FUSE file, direct I/O, 4 KiB blocks", || Loop::attach(&p, true, false).map(|l| {
             let d = json!({ "device": l.path, "direct_io": l.direct_io });
             (l, d)
         }).map_err(|e| e.to_string()))

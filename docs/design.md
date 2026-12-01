@@ -113,6 +113,20 @@ more. v0.1.0 tried a sleep's page loads only 5 times more, with no
 pause, and exited unclean while the remote was down. A periodic
 checkpoint still does, and fails then.
 
+**A read-only mount** (`fpac mount --read-only`) reads a disk as its head
+left it: a platform's check of what a disk holds before it trusts it (a
+computer's move onto a disk, end to end). It opens the head as any life
+does, but runs no flusher: it ships nothing and posts no head, so the disk
+and its head are left as they were. The loop device is read-only and ext4
+is mounted read-only; a write or discard that reaches it anyway is refused
+(`EROFS`). A disk with nothing shipped is refused, since there is nothing
+to read, and so is an ext4 whose journal needs replaying (a head a crash
+left): the kernel refuses to replay it on a read-only device, and read
+without it, files could be missing or stale. Every mount locks its state
+directory and its cache file before it touches either, so a read-only
+mount beside a running one can't take the writer's cache (by any path to
+it) or its FUSE file.
+
 While awake: a cut about once a second when something changed. **A cut
 only names its extents**; each segment is built from the cache file
 when a put slot is free, and eight puts are in flight at once, each

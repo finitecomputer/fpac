@@ -372,6 +372,9 @@ pub struct Disk {
     port: u16,
     pub stats: Stats,
     pub fenced: AtomicBool,
+    /// Opened read-only (`fpac mount --read-only`): every write and punch
+    /// is refused, and nothing ships (no flusher runs).
+    pub read_only: AtomicBool,
     /// Extents the pack is bringing: a read of one waits for it (at most
     /// PACK_WAIT_MS) rather than fetching it twice.
     /// The pack's extents still on their way, each with its place in the
@@ -409,7 +412,7 @@ impl Disk {
         let cache_max = usize::try_from(cache_max_bytes / EXTENT_BYTES as u64).expect("bounded by the volume");
         let reader = cache.reader()?;
         let reader_key = cache.key();
-        Ok(Disk { inner: Mutex::new(Inner { store, cache }), reader, reader_key, cut: Condvar::new(), pool: Mutex::new(Vec::new()), host: host.to_string(), port, stats: Stats::default(), fenced: AtomicBool::new(false), coming: Mutex::new(Default::default()), came: Condvar::new(), waited: Mutex::new(Vec::new()), cache_max: AtomicUsize::new(cache_max), cache_ceiling: cache_max, evict: Mutex::new(Evictor::new(cache_max)), streams: Mutex::new(Vec::new()), windows: AtomicU64::new(0), me: std::sync::OnceLock::new(), pinned: Mutex::new(Default::default()), wake: (Mutex::new(Wake::default()), Condvar::new()), cut_wanted: AtomicBool::new(false) })
+        Ok(Disk { inner: Mutex::new(Inner { store, cache }), reader, reader_key, cut: Condvar::new(), pool: Mutex::new(Vec::new()), host: host.to_string(), port, stats: Stats::default(), fenced: AtomicBool::new(false), read_only: AtomicBool::new(false), coming: Mutex::new(Default::default()), came: Condvar::new(), waited: Mutex::new(Vec::new()), cache_max: AtomicUsize::new(cache_max), cache_ceiling: cache_max, evict: Mutex::new(Evictor::new(cache_max)), streams: Mutex::new(Vec::new()), windows: AtomicU64::new(0), me: std::sync::OnceLock::new(), pinned: Mutex::new(Default::default()), wake: (Mutex::new(Wake::default()), Condvar::new()), cut_wanted: AtomicBool::new(false) })
     }
 
     /// Extents' bytes from the cache file, without the lock: a write
@@ -931,6 +934,9 @@ impl Backing for Disk {
     }
 
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), BackingError> {
+        if self.read_only.load(Ordering::SeqCst) {
+            return Err(BackingError::ReadOnly);
+        }
         for (e, within, n, at) in pieces(offset, data.len()) {
             if let Err(err) = self.write_extent(e, within, &data[at..at + n]) {
                 return Err(self.write_failed(err));
@@ -950,6 +956,9 @@ impl Backing for Disk {
     }
 
     fn punch(&self, offset: u64, length: u64) -> Result<(), BackingError> {
+        if self.read_only.load(Ordering::SeqCst) {
+            return Err(BackingError::ReadOnly);
+        }
         let zeros = vec![0u8; EXTENT_BYTES as usize];
         for (e, within, n, _) in pieces(offset, usize::try_from(length).expect("bounded")) {
             let r = if within == 0 && n == EXTENT_BYTES as usize { self.punch_extent(e) } else { self.write_extent(e, within, &zeros[..n]) };
