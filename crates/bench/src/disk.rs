@@ -555,6 +555,46 @@ pub fn smoke(p: &mut dyn Place) -> Result<Value, String> {
     }))
 }
 
+/// A read-only mount (`fpac mount --read-only`) between two lives: it
+/// reads every file the first wrote (CHECK_A), a write is refused, and the
+/// disk's head and objects are left as they were; the next life mounts as
+/// any does and finds the first's files whole.
+pub fn read_only(p: &mut dyn Place) -> Result<Value, String> {
+    let st1 = p.start()?;
+    let m1 = mount(p)?;
+    let (code, out) = p.sh(WRITE_A)?;
+    if code != 0 {
+        return Err(format!("writing: {out}"));
+    }
+    let s1 = sleep(p)?;
+    p.kill()?;
+    let (head1, objects1) = p.listing()?;
+    let st2 = p.start()?;
+    let m2 = mount_with(p, "--read-only")?;
+    // SQLite opens a WAL database on read-only media only as immutable
+    // (it would write its -shm file otherwise): SQLite's rule, not FPAC's
+    let (check_code, check) = p.sh(&CHECK_A.replace("sqlite3 db.sqlite", "sqlite3 'file:db.sqlite?immutable=1'"))?;
+    let (_, write) = p.sh("touch /data/written-while-read-only 2>&1; echo \"code=$?\"")?;
+    let s2 = sleep(p)?;
+    p.kill()?;
+    let (head2, objects2) = p.listing()?;
+    let st3 = p.start()?;
+    let m3 = mount(p)?;
+    let (check3_code, check3) = p.sh(&format!("{CHECK_A}\ntest ! -e /data/written-while-read-only && echo none-written"))?;
+    let s3 = sleep(p)?;
+    p.kill()?;
+    let whole = |c: &str| ["files-ok", "sqlite-ok", "rows-ok", "git-ok", "head-ok"].iter().all(|w| c.contains(w));
+    let refused = write.contains("Read-only file system") && !write.contains("code=0");
+    let same = head2 == head1 && objects2.len() == objects1.len();
+    let ok = check_code == 0 && whole(&check) && refused && same && s2["flushed"].is_null() && check3_code == 0 && whole(&check3) && check3.contains("none-written");
+    Ok(json!({
+        "what": p.what(), "ok": ok,
+        "life1": { "start": st1, "mount": m1, "sleep": s1, "head": head1, "objects": objects1.len() },
+        "read_only": { "start": st2, "mount": m2, "check": check, "check_code": check_code, "write": write, "refused": refused, "sleep": s2, "head": head2, "objects": objects2.len(), "head_and_objects_unchanged": same },
+        "life3": { "start": st3, "mount": m3, "check": check3, "check_code": check3_code, "sleep": s3 },
+    }))
+}
+
 fn count_objects(root: &Path) -> Value {
     let mut n = 0u64;
     let mut bytes = 0u64;

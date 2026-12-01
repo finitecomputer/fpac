@@ -1,13 +1,16 @@
 //! `fpac`: the disk's daemon in the guest (docs/design.md).
 //!
-//! fpac mount --dir <path> [--host <h>] [--port <p>] [--state <dir>] [--cache <file>]
+//! fpac mount --dir <path> [--host <h>] [--port <p>] [--state <dir>] [--cache <file>] [--read-only]
 //! fpac status [--state <dir>]
 //!
 //! `mount` opens this life's disk from the remote, serves it as one FUSE
 //! file, puts a loop device over that and ext4 on the loop device at
 //! `--dir` (making ext4 first on a new disk), and stays: it flushes about
 //! once a second, and on SIGTERM or SIGINT it unmounts, makes its last
-//! flush, the pack and a checkpoint, and exits 0. Each step is one JSON
+//! flush, the pack and a checkpoint, and exits 0. With `--read-only` it
+//! reads the disk's head as it is: no flusher, no head posted, nothing
+//! put, ext4 mounted read-only with its journal left as it is; a disk
+//! with nothing shipped is refused. Each step is one JSON
 //! line on stderr with its time. `status` prints what the daemon last
 //! wrote to `<state>/status.json`.
 
@@ -130,7 +133,10 @@ pub fn main() {
                     std::process::exit(1);
                 }
             };
-            match mount(Path::new(&dir), &host, port, &state, &cache, cache_max, key) {
+            // a read of the disk as its head left it, nothing written: a
+            // platform's check of what a disk holds (docs/design.md)
+            let read_only = args.iter().any(|a| a == "--read-only");
+            match mount(Path::new(&dir), (&host, port), &state, &cache, cache_max, key, read_only) {
                 Ok(()) => {}
                 Err(e) => {
                     eprintln!("{}", json!({ "fpac": "error", "why": e }));
@@ -586,7 +592,9 @@ fn room_watcher(disk: Arc<Disk>, cache_path: PathBuf, t0: Instant) {
     }
 }
 
-fn mount(dir: &Path, host: &str, port: u16, state: &Path, cache_path: &Path, cache_max: Option<u64>, key: Option<[u8; 32]>) -> Result<(), String> {
+/// `remote`: the host and port it reaches the remote by.
+fn mount(dir: &Path, remote: (&str, u16), state: &Path, cache_path: &Path, cache_max: Option<u64>, key: Option<[u8; 32]>, read_only: bool) -> Result<(), String> {
+    let (host, port) = remote;
     let t0 = Instant::now();
     let signals = block_signals();
     let locked = lock_memory();
@@ -600,8 +608,13 @@ fn mount(dir: &Path, host: &str, port: u16, state: &Path, cache_path: &Path, cac
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let Opened { mut store, volume, disk: disk_name, fresh, packs, rounds } = open_store(host, port, key)?;
-    event(t0, "opened", json!({ "disk": disk_name, "epoch": store.epoch(), "volume_bytes": volume, "new": fresh, "replayed": store.opened().replayed, "extents_mapped": store.opened().extents_mapped, "pages": store.opened().pages, "rounds": rounds, "memory_locked": locked, "writeback_set": writeback, "sealed": store.sealed() }));
-    store.record_boot();
+    event(t0, "opened", json!({ "disk": disk_name, "epoch": store.epoch(), "volume_bytes": volume, "new": fresh, "replayed": store.opened().replayed, "extents_mapped": store.opened().extents_mapped, "pages": store.opened().pages, "rounds": rounds, "memory_locked": locked, "writeback_set": writeback, "sealed": store.sealed(), "read_only": read_only }));
+    if read_only && fresh {
+        return Err("a read-only mount of a disk with nothing shipped".into());
+    }
+    if !read_only {
+        store.record_boot();
+    }
     // a sealed disk's cache holds only ciphertext: the host's disk is not
     // trusted (docs/encryption.md)
     let cache_seal = key.map(|k| (Arc::new(fpac_format::Sealer::new(&k, &disk_name)), store.epoch()));
@@ -609,6 +622,7 @@ fn mount(dir: &Path, host: &str, port: u16, state: &Path, cache_path: &Path, cac
     let bound = cache_bound(cache_path, volume, cache_max)?;
     event(t0, "cache", json!({ "bound_bytes": bound, "asked_bytes": cache_max }));
     let disk = Arc::new(Disk::new(store, cache, host, port, bound).map_err(|e| format!("the cache file: {e}"))?);
+    disk.read_only.store(read_only, Ordering::SeqCst);
     disk.set_me();
     let progress = Arc::new(Progress::default());
     // the pack's head before the mount; the rest of it beside the mount
@@ -626,15 +640,16 @@ fn mount(dir: &Path, host: &str, port: u16, state: &Path, cache_path: &Path, cac
             std::thread::spawn(move || fetch_pack(&d, t0, kind, v, from));
         }
     }
-    let flusher = {
+    // a read-only mount ships nothing and posts no head: no flusher
+    let flusher = (!read_only).then(|| {
         let (d, p, w) = (disk.clone(), progress.clone(), status_writer(state.to_path_buf(), t0));
         std::thread::spawn(move || flush::run(d, p, w))
-    };
+    });
     {
         let (d, c) = (disk.clone(), cache_path.to_path_buf());
         std::thread::spawn(move || room_watcher(d, c, t0));
     }
-    {
+    if !read_only {
         let d = disk.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(BOOT_RECORD_MS));
@@ -646,13 +661,17 @@ fn mount(dir: &Path, host: &str, port: u16, state: &Path, cache_path: &Path, cac
     let backing: Arc<dyn Backing> = disk.clone();
     let fuse = FuseMount::mount(&fuse_dir, File::new(volume), backing).map_err(|e| e.to_string())?;
     event(t0, "fuse", json!({ "io_flusher": fuse.io_flusher }));
-    let lo = Loop::attach(&fuse.path(), true).map_err(|e| e.to_string())?;
+    let lo = Loop::attach(&fuse.path(), true, read_only).map_err(|e| e.to_string())?;
     event(t0, "loop", json!({ "device": lo.path, "direct_io": lo.direct_io }));
-    if fresh {
-        linux::mkfs_ext4(&lo.path).map_err(|e| e.to_string())?;
-        event(t0, "mkfs", json!({}));
+    if read_only {
+        linux::mount_ext4_read_only(&lo.path, dir).map_err(|e| e.to_string())?;
+    } else {
+        if fresh {
+            linux::mkfs_ext4(&lo.path).map_err(|e| e.to_string())?;
+            event(t0, "mkfs", json!({}));
+        }
+        linux::mount_ext4(&lo.path, dir).map_err(|e| e.to_string())?;
     }
-    linux::mount_ext4(&lo.path, dir).map_err(|e| e.to_string())?;
     event(t0, "mounted", json!({ "dir": dir, "misses": disk.stats.misses.load(Ordering::Relaxed), "pack_waits": disk.stats.pack_waits.load(Ordering::Relaxed), "waited_at": *disk.waited.lock().unwrap() }));
     // until SIGTERM or SIGINT
     let mut sig: libc::c_int = 0;
@@ -668,6 +687,15 @@ fn mount(dir: &Path, host: &str, port: u16, state: &Path, cache_path: &Path, cac
         let frozen = linux::freeze(dir);
         event(t0, "ext4-frozen", json!({ "ok": frozen.is_ok(), "error": frozen.err().map(|e| e.to_string()) }));
     }
+    let Some(flusher) = flusher else {
+        // read-only: nothing to ship, nothing posted
+        assert!(read_only, "only a read-only mount runs no flusher");
+        if ok {
+            let _ = fuse.unmount();
+        }
+        event(t0, "exit", json!({ "read_only": true }));
+        return if ok { Ok(()) } else { Err("its ext4 would not unmount".into()) };
+    };
     disk.stop_flusher();
     let _ = flusher.join();
     let last = flush::last(&disk, &progress).map_err(|e| e.to_string());
@@ -718,6 +746,31 @@ mod tests {
         disk.read_at(extent * E, &mut b).unwrap();
         assert!(b.iter().all(|x| *x == b[0]), "extent {extent} reads as one write");
         b[0]
+    }
+
+    #[test]
+    fn a_read_only_disk_reads_what_its_head_holds_and_refuses_every_write() {
+        use fpac_device::serve::BackingError;
+        let dir = std::env::temp_dir().join(format!("fpac-read-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (first, disk, _) = life(Folder::new(&dir, "disk", 1), &dir);
+        write(&disk, IN_PAGE_0, 0xa1);
+        write(&disk, IN_PAGE_1, 0xa2);
+        flush::last(&disk, &Progress::default()).unwrap();
+        let (second, disk, _) = life(first.next_life(2), &dir);
+        disk.read_only.store(true, Ordering::SeqCst);
+        let head = *second.head.lock().unwrap();
+        assert!(head.is_some_and(|h| h.epoch == 1 && h.clean), "the first life slept clean");
+        assert_eq!((read(&disk, IN_PAGE_0), read(&disk, IN_PAGE_1)), (0xa1, 0xa2), "it reads what the head holds");
+        assert!(matches!(disk.write_at(IN_PAGE_0 * E, &vec![0xee; E as usize]), Err(BackingError::ReadOnly)), "a write is refused");
+        assert!(matches!(disk.punch(IN_PAGE_1 * E, E), Err(BackingError::ReadOnly)), "a punch is refused");
+        // nothing changed: the extents read as before, the head is the
+        // first life's, and nothing was put under the read's own life
+        assert_eq!((read(&disk, IN_PAGE_0), read(&disk, IN_PAGE_1)), (0xa1, 0xa2));
+        assert_eq!(*second.head.lock().unwrap(), head, "no head posted");
+        assert!(std::fs::read_dir(dir.join("disk").join("e2")).map_or(true, |mut d| d.next().is_none()), "nothing put under its life");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Two lives: the first writes in both pages and sleeps clean; the

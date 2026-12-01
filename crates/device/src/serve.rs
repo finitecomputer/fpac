@@ -22,6 +22,9 @@ pub enum BackingError {
     Io(String),
     #[error("the backing's disk is full: {0}")]
     NoSpace(String),
+    /// A write to a backing opened read-only (`fpac mount --read-only`).
+    #[error("the backing is read-only")]
+    ReadOnly,
 }
 
 impl BackingError {
@@ -38,6 +41,7 @@ impl BackingError {
         match self {
             BackingError::Io(_) => errno::EIO,
             BackingError::NoSpace(_) => errno::ENOSPC,
+            BackingError::ReadOnly => errno::EROFS,
         }
     }
 }
@@ -359,6 +363,13 @@ mod tests {
         assert_eq!(&m.0.lock().unwrap()[..4], &[0, 0, 0, 0]);
         b[24..28].copy_from_slice(&0x8u32.to_ne_bytes());
         assert_eq!(status(&answer(&f, &m, &request(opcode::FALLOCATE, abi::FILE_ID, &b), &mut buf)), -errno::EOPNOTSUPP);
+    }
+
+    // Goal: a write to a read-only backing is answered EROFS, the error a
+    // read-only filesystem gives, not EIO.
+    #[test]
+    fn a_read_only_backing_answers_erofs() {
+        assert_eq!(BackingError::ReadOnly.errno(), errno::EROFS);
     }
 
     // Goal: a write the backing's disk has no room for is answered ENOSPC,
