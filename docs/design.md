@@ -123,8 +123,9 @@ is mounted read-only; a write or discard that reaches it anyway is refused
 to read, and so is an ext4 whose journal needs replaying (a head a crash
 left): the kernel refuses to replay it on a read-only device, and read
 without it, files could be missing or stale. Every mount locks its state
-directory and its cache before it touches either, so a read-only mount
-beside a running one can't take the writer's cache or FUSE file.
+directory and its cache file before it touches either, so a read-only
+mount beside a running one can't take the writer's cache (by any path to
+it) or its FUSE file.
 
 While awake: a cut about once a second when something changed. **A cut
 only names its extents**; each segment is built from the cache file

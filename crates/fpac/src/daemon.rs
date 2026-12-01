@@ -202,12 +202,14 @@ fn lock_memory() -> bool {
     unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &lim) == 0 && libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE | libc::MCL_ONFAULT) == 0 }
 }
 
-/// What a mount holds for its life: its state directory and its cache,
-/// each locked (`flock`, exclusive) before either is touched, so a second
-/// mount that names either is refused before it truncates a cache another
-/// holds unshipped writes in, or mounts over another's FUSE file (a
-/// verifier beside a running disk given the writer's defaults: Codex on
-/// v0.1.2). Released as the process ends, however it ends.
+/// What a mount holds for its life: its state directory (a lock file in
+/// it) and its cache file itself, each locked (`flock`, exclusive) before
+/// either is touched, so a second mount that names either, by any path (a
+/// link to the cache locks the same file), is refused before it truncates
+/// a cache another holds unshipped writes in, or mounts over another's
+/// FUSE file (a verifier beside a running disk given the writer's
+/// defaults: Codex on v0.1.2). Opened without truncating; released as the
+/// process ends, however it ends.
 struct Claim {
     _state: std::fs::File,
     _cache: std::fs::File,
@@ -228,7 +230,7 @@ fn claim(state: &Path, cache: &Path) -> Result<Claim, String> {
             false => format!("lock {}: {e}", p.display()),
         })
     };
-    Ok(Claim { _state: lock(state.join("lock"), "the state directory")?, _cache: lock(cache.with_extension("lock"), "the cache")? })
+    Ok(Claim { _state: lock(state.join("lock"), "the state directory")?, _cache: lock(cache.to_path_buf(), "the cache")? })
 }
 
 /// Fetches at once in the open's round (docs/design.md, A wake): a
@@ -785,9 +787,9 @@ mod tests {
     }
 
     /// Goal (Codex on v0.1.2): a mount that names a state directory or a
-    /// cache a running mount holds is refused before it touches either,
-    /// the held cache's bytes left as they were; once the first is gone,
-    /// they are free. Method: claims in one process (an `flock` held by
+    /// cache a running mount holds, the cache by a link too, is refused
+    /// before it touches either, the held cache's bytes left as they were;
+    /// once the first is gone, they are free. Method: claims in one process (an `flock` held by
     /// one open file refuses another's).
     #[test]
     fn a_mount_never_takes_another_mounts_state_or_cache() {
@@ -803,6 +805,11 @@ mod tests {
         let e = claim(&state, &dir.join("cache-2")).err().expect("the same state directory is refused");
         assert!(e.contains("the state directory is another mount's"), "{e}");
         let e = claim(&other_state, &cache).err().expect("the same cache is refused");
+        assert!(e.contains("the cache is another mount's"), "{e}");
+        // a link to it names the same file (Codex on v0.1.2)
+        let alias = dir.join("alias");
+        std::os::unix::fs::symlink(&cache, &alias).unwrap();
+        let e = claim(&other_state, &alias).err().expect("a link to the same cache is refused");
         assert!(e.contains("the cache is another mount's"), "{e}");
         assert_eq!(std::fs::read(&cache).unwrap(), b"unshipped", "a refused claim touches no cache");
         drop(first);
