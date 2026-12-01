@@ -401,11 +401,14 @@ pub fn mount_ext4(device: &Path, target: &Path) -> Result<(), DeviceError> {
     }
 }
 
-/// Mounts the ext4 on `device` at `target` read-only, its journal not
-/// replayed (`noload`): nothing is written to the device, so a disk read
-/// to check what it holds is left as it was (`fpac mount --read-only`).
+/// Mounts the ext4 on `device` (a read-only device) at `target` read-only:
+/// nothing is written to the device, so a disk read to check what it holds
+/// is left as it was (`fpac mount --read-only`). An ext4 whose journal
+/// needs replaying is refused (EROFS, the kernel's own rule for a
+/// read-only device): read without its journal, files could be missing or
+/// stale (Codex on v0.1.2).
 pub fn mount_ext4_read_only(device: &Path, target: &Path) -> Result<(), DeviceError> {
-    let (fstype, data) = (CString::new("ext4").unwrap(), CString::new("noload").unwrap());
+    let (fstype, data) = (CString::new("ext4").unwrap(), CString::new("").unwrap());
     // SAFETY: mount with valid C strings.
     let r = unsafe { libc::mount(cstr(device).as_ptr(), cstr(target).as_ptr(), fstype.as_ptr(), libc::MS_NOATIME | libc::MS_RDONLY, data.as_ptr().cast()) };
     if r == 0 {

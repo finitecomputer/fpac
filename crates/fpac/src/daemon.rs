@@ -202,6 +202,35 @@ fn lock_memory() -> bool {
     unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &lim) == 0 && libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE | libc::MCL_ONFAULT) == 0 }
 }
 
+/// What a mount holds for its life: its state directory and its cache,
+/// each locked (`flock`, exclusive) before either is touched, so a second
+/// mount that names either is refused before it truncates a cache another
+/// holds unshipped writes in, or mounts over another's FUSE file (a
+/// verifier beside a running disk given the writer's defaults: Codex on
+/// v0.1.2). Released as the process ends, however it ends.
+struct Claim {
+    _state: std::fs::File,
+    _cache: std::fs::File,
+}
+
+fn claim(state: &Path, cache: &Path) -> Result<Claim, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let lock = |p: PathBuf, what: &str| -> Result<std::fs::File, String> {
+        let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).custom_flags(libc::O_CLOEXEC).open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        // SAFETY: flock on a descriptor this function owns.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(f);
+        }
+        let e = std::io::Error::last_os_error();
+        Err(match e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            true => format!("{what} is another mount's ({} is locked)", p.display()),
+            false => format!("lock {}: {e}", p.display()),
+        })
+    };
+    Ok(Claim { _state: lock(state.join("lock"), "the state directory")?, _cache: lock(cache.with_extension("lock"), "the cache")? })
+}
+
 /// Fetches at once in the open's round (docs/design.md, A wake): a
 /// 20 GB ext4 spreads its metadata over 22 map pages, with 16 segment
 /// headers and the pack's head that is 39 asks, and each round trip to R2
@@ -607,6 +636,8 @@ fn mount(dir: &Path, remote: (&str, u16), state: &Path, cache_path: &Path, cache
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    // before the cache or the FUSE file is touched
+    let _claim = claim(state, cache_path)?;
     let Opened { mut store, volume, disk: disk_name, fresh, packs, rounds } = open_store(host, port, key)?;
     event(t0, "opened", json!({ "disk": disk_name, "epoch": store.epoch(), "volume_bytes": volume, "new": fresh, "replayed": store.opened().replayed, "extents_mapped": store.opened().extents_mapped, "pages": store.opened().pages, "rounds": rounds, "memory_locked": locked, "writeback_set": writeback, "sealed": store.sealed(), "read_only": read_only }));
     if read_only && fresh {
@@ -664,7 +695,12 @@ fn mount(dir: &Path, remote: (&str, u16), state: &Path, cache_path: &Path, cache
     let lo = Loop::attach(&fuse.path(), true, read_only).map_err(|e| e.to_string())?;
     event(t0, "loop", json!({ "device": lo.path, "direct_io": lo.direct_io }));
     if read_only {
-        linux::mount_ext4_read_only(&lo.path, dir).map_err(|e| e.to_string())?;
+        // refused (its ext4 needs its journal replayed): nothing left mounted
+        if let Err(e) = linux::mount_ext4_read_only(&lo.path, dir) {
+            let _ = lo.detach();
+            let _ = fuse.unmount();
+            return Err(e.to_string());
+        }
     } else {
         if fresh {
             linux::mkfs_ext4(&lo.path).map_err(|e| e.to_string())?;
@@ -746,6 +782,32 @@ mod tests {
         disk.read_at(extent * E, &mut b).unwrap();
         assert!(b.iter().all(|x| *x == b[0]), "extent {extent} reads as one write");
         b[0]
+    }
+
+    /// Goal (Codex on v0.1.2): a mount that names a state directory or a
+    /// cache a running mount holds is refused before it touches either,
+    /// the held cache's bytes left as they were; once the first is gone,
+    /// they are free. Method: claims in one process (an `flock` held by
+    /// one open file refuses another's).
+    #[test]
+    fn a_mount_never_takes_another_mounts_state_or_cache() {
+        let dir = std::env::temp_dir().join(format!("fpac-claim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (state, other_state) = (dir.join("state"), dir.join("state-2"));
+        for d in [&state, &other_state] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let cache = dir.join("cache");
+        std::fs::write(&cache, b"unshipped").unwrap();
+        let first = claim(&state, &cache).unwrap();
+        let e = claim(&state, &dir.join("cache-2")).err().expect("the same state directory is refused");
+        assert!(e.contains("the state directory is another mount's"), "{e}");
+        let e = claim(&other_state, &cache).err().expect("the same cache is refused");
+        assert!(e.contains("the cache is another mount's"), "{e}");
+        assert_eq!(std::fs::read(&cache).unwrap(), b"unshipped", "a refused claim touches no cache");
+        drop(first);
+        claim(&state, &cache).expect("free once the first mount is gone");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -11,7 +11,7 @@
 //!            --count n --threads t --size-max bytes [--write] [--label <l>]
 //! fpac-bench exec <argv…> | destroy               the running Cloudflare container, for debugging
 //! fpac-bench lives --place krun|cloudflare [--write]       a new disk across two lives, checked
-//! fpac-bench read-only --place krun|cloudflare [--write]   a read-only mount between two lives: reads, refuses, changes nothing
+//! fpac-bench read-only --place krun|cloudflare [--write]   read-only mounts between lives: a clean head read, a crash's refused, nothing changed
 //! fpac-bench crash --place krun|cloudflare [--rounds n] [--write]  guests killed mid-write, each next life checked
 //! fpac-bench wake --place krun|cloudflare [--gb n] [--wakes n] [--write]  a disk of n GB woken on fresh guests
 //! fpac-bench deploy                                the stand-in Worker, its bucket, its image
