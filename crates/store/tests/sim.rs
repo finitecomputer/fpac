@@ -998,6 +998,176 @@ fn a_cleaner_stopped_anywhere_leaves_a_disk_that_opens() {
     }
 }
 
+// Goal: a segment that maps an extent past the volume this life was given
+// is refused at the open, typed, never an assertion that stops the
+// process: a disk given a smaller volume than it was written with, or a
+// guest that wrote such a segment under its own life (it may put anything
+// there), is corrupt to the open that replays it. Method: a first life
+// on twice the volume writes past the smaller one and crashes (no
+// checkpoint, so the open's volume check does not see it); the next open
+// on the smaller volume. Then the same after a checkpoint: a life on the
+// smaller volume sleeps, the next on twice it writes past it and
+// crashes, and an open on the smaller one replays it.
+#[test]
+fn a_segment_past_the_volume_is_refused_at_the_open() {
+    for checkpointed in [false, true] {
+        let mut remote = SimRemote::new(31, CALM);
+        let mut platform = Platform { head: None, running: 0 };
+        let past = VOLUME / EXTENT_BYTES as u64 + 5;
+        let mut epoch = 1;
+        if checkpointed {
+            let mut life = open(&mut remote, &mut platform, epoch, BTreeMap::new(), u64::MAX);
+            life.post_head().unwrap();
+            life.store.write(life.remote, &mut life.cache, 3, 0, &content(1)).unwrap();
+            life.sleep(&mut Rng(3)).unwrap();
+            epoch += 1;
+        }
+        let mut life = open_sized(&mut remote, &mut platform, epoch, BTreeMap::new(), u64::MAX, 2 * VOLUME);
+        life.post_head().unwrap();
+        for e in [4, past] {
+            life.store.write(life.remote, &mut life.cache, e, 0, &content(e)).unwrap();
+        }
+        life.flush().unwrap();
+        life.land_all(&mut Rng(3)).unwrap();
+        // a crash; the next open is given the smaller volume
+        drop(life);
+        platform.running = epoch + 1;
+        let r = Store::open(&mut remote, &OpenInfo { epoch: epoch + 1, volume_bytes: VOLUME, head: platform.head, seal: None });
+        assert!(matches!(r, Err(StoreError::Corrupt(ref why)) if why.contains("past the volume")), "checkpointed {checkpointed}: {:?}", r.err());
+    }
+}
+
+// Goal: a cut that never finished is left out at the open, whatever it
+// maps, as before: only a whole cut past the volume is refused. Method: a
+// life on twice the volume writes 200 extents past the smaller one in one
+// cut (two segments), only the first lands, and it crashes; an open on the
+// smaller volume replays nothing and opens.
+#[test]
+fn an_unfinished_cut_past_the_volume_is_left_out() {
+    let mut remote = SimRemote::new(32, CALM);
+    let mut platform = Platform { head: None, running: 0 };
+    let past = VOLUME / EXTENT_BYTES as u64 + 5;
+    let mut life = open_sized(&mut remote, &mut platform, 1, BTreeMap::new(), u64::MAX, 2 * VOLUME);
+    life.post_head().unwrap();
+    for e in past..past + 200 {
+        life.store.write(life.remote, &mut life.cache, e, 0, &content(e)).unwrap();
+    }
+    life.flush().unwrap();
+    assert!(life.build_one().unwrap(), "the cut's first segment");
+    life.land_one(&mut Rng(3)).unwrap();
+    assert!(life.remote.objects.contains_key("e1/s1") && !life.remote.objects.contains_key("e1/s2"), "only the first segment landed");
+    drop(life);
+    platform.running = 2;
+    let s = Store::open(&mut remote, &OpenInfo { epoch: 2, volume_bytes: VOLUME, head: platform.head, seal: None }).expect("an unfinished cut is left out");
+    assert_eq!(s.opened().replayed, 0);
+}
+
+// Goal (FIN-942): a checkpoint whose end names a segment number no life
+// reaches (its sums whole: a guest may write and name such a checkpoint)
+// is refused at the open, typed, not overflowed. Method: a life writes and
+// takes a checkpoint; that checkpoint written again with its end at
+// u64::MAX, and the head pointed at it; an open.
+#[test]
+fn a_checkpoint_past_any_segment_number_is_refused() {
+    let mut remote = SimRemote::new(33, CALM);
+    let mut platform = Platform { head: None, running: 0 };
+    let mut life = open(&mut remote, &mut platform, 1, BTreeMap::new(), u64::MAX);
+    life.post_head().unwrap();
+    life.store.write(life.remote, &mut life.cache, 3, 0, &content(1)).unwrap();
+    life.flush().unwrap();
+    life.land_all(&mut Rng(3)).unwrap();
+    life.checkpoint().unwrap();
+    drop(life);
+    let cr = platform.head.unwrap().checkpoint.unwrap();
+    let mut c = format::decode_checkpoint(&remote.objects[&format::checkpoint_name(cr.epoch, cr.seq)]).unwrap();
+    assert_eq!(c.end.epoch, 1, "its end is the head life's");
+    c.end.seq = u64::MAX;
+    c.seq += 1;
+    let body = format::encode_checkpoint(&c);
+    let sum = format::sha256(&body);
+    remote.objects.insert(format::checkpoint_name(c.epoch, c.seq), body);
+    platform.head = Some(Head { epoch: 1, checkpoint: Some(fpac_store::CheckpointRef { epoch: 1, seq: c.seq, sum }), clean: false });
+    let r = Store::open(&mut remote, &OpenInfo { epoch: 2, volume_bytes: VOLUME, head: platform.head, seal: None });
+    assert!(matches!(r, Err(StoreError::Corrupt(ref why)) if why.contains("past any a life writes")), "{:?}", r.err());
+}
+
+// Goal (FIN-942): a map page that places an extent past the end of any
+// object a segment can be (its sums whole) is refused when it is
+// installed, typed, never overflowed when a read plans the extents after
+// it. Method: a life writes two neighbouring extents and sleeps; its page
+// written again with the first placed at u32::MAX - 100, and its
+// checkpoint and the head with it; an open (it loads the boot's page).
+#[test]
+fn a_page_placing_past_any_segment_is_refused() {
+    let mut remote = SimRemote::new(34, CALM);
+    let mut platform = Platform { head: None, running: 0 };
+    let mut life = open(&mut remote, &mut platform, 1, BTreeMap::new(), u64::MAX);
+    life.post_head().unwrap();
+    for e in [0u64, 1] {
+        life.store.write(life.remote, &mut life.cache, e, 0, &content(e)).unwrap();
+    }
+    life.sleep(&mut Rng(3)).unwrap();
+    drop(life);
+    let cr = platform.head.unwrap().checkpoint.unwrap();
+    let mut c = format::decode_checkpoint(&remote.objects[&format::checkpoint_name(cr.epoch, cr.seq)]).unwrap();
+    let pr = c.pages.iter_mut().find(|p| p.page == 0).unwrap();
+    let pname = fpac_store::page_name(pr);
+    let (page, mut entries) = format::decode_page(&remote.objects[&pname]).unwrap();
+    entries[0].1.offset = u32::MAX - 100;
+    let body = format::encode_page(page, &entries);
+    pr.sum = format::sha256(&body);
+    remote.objects.insert(pname, body);
+    assert!(c.boot_pages.contains(&0), "the open loads page 0");
+    c.seq += 1;
+    let body = format::encode_checkpoint(&c);
+    let sum = format::sha256(&body);
+    remote.objects.insert(format::checkpoint_name(c.epoch, c.seq), body);
+    platform.head = Some(Head { epoch: 1, checkpoint: Some(fpac_store::CheckpointRef { epoch: 1, seq: c.seq, sum }), clean: true });
+    let r = Store::open(&mut remote, &OpenInfo { epoch: 2, volume_bytes: VOLUME, head: platform.head, seal: None });
+    assert!(matches!(r, Err(StoreError::Corrupt(ref why)) if why.contains("past any segment's end")), "{:?}", r.err());
+}
+
+// Goal (FIN-942): a page with one placement out of range is refused whole:
+// none of its placements joins the map, so no later read goes by the
+// others. Method: as above, the out-of-range placement on the page's
+// second extent and the page left out of the boot's (the open succeeds);
+// a read of the first extent loads the page and is refused, twice.
+#[test]
+fn a_page_with_one_bad_placement_is_refused_whole() {
+    let mut remote = SimRemote::new(35, CALM);
+    let mut platform = Platform { head: None, running: 0 };
+    let mut life = open(&mut remote, &mut platform, 1, BTreeMap::new(), u64::MAX);
+    life.post_head().unwrap();
+    for e in [0u64, 1] {
+        life.store.write(life.remote, &mut life.cache, e, 0, &content(e)).unwrap();
+    }
+    life.sleep(&mut Rng(3)).unwrap();
+    drop(life);
+    let cr = platform.head.unwrap().checkpoint.unwrap();
+    let mut c = format::decode_checkpoint(&remote.objects[&format::checkpoint_name(cr.epoch, cr.seq)]).unwrap();
+    let pr = c.pages.iter_mut().find(|p| p.page == 0).unwrap();
+    let pname = fpac_store::page_name(pr);
+    let (page, mut entries) = format::decode_page(&remote.objects[&pname]).unwrap();
+    assert_eq!(entries[1].0, 1, "the page's second entry is extent 1");
+    entries[1].1.offset = u32::MAX - 100;
+    let body = format::encode_page(page, &entries);
+    pr.sum = format::sha256(&body);
+    remote.objects.insert(pname, body);
+    c.boot_pages.clear();
+    c.pack = None;
+    c.seq += 1;
+    let body = format::encode_checkpoint(&c);
+    let sum = format::sha256(&body);
+    remote.objects.insert(format::checkpoint_name(c.epoch, c.seq), body);
+    platform.head = Some(Head { epoch: 1, checkpoint: Some(fpac_store::CheckpointRef { epoch: 1, seq: c.seq, sum }), clean: true });
+    let mut s = Store::open(&mut remote, &OpenInfo { epoch: 2, volume_bytes: VOLUME, head: platform.head, seal: None }).expect("no page loaded at the open");
+    let mut cache = MemCache::default();
+    for _ in 0..2 {
+        let r = s.read(&mut remote, &mut cache, 0, &mut vec![0u8; EXT]);
+        assert!(matches!(r, Err(StoreError::Corrupt(ref why)) if why.contains("past any segment's end")), "{r:?}");
+    }
+}
+
 // Goal: a sealed disk opens only with its key: another key, another
 // disk's name, or no key at all is refused at the open, before any read.
 // Method: a sealed life that writes and sleeps; three opens of it.
