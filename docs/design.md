@@ -28,6 +28,87 @@ Why it is fast:
   second while awake; a sleep sends the last second.
 - **Nothing is lost by more than a second or two.**
 
+## What's unusual about FPAC, and how we keep restores boring
+
+**What's unusual.** Most computers keep their files on a disk someone
+else wrote the hard parts of. FPAC writes three of them itself:
+
+- **Its own block layer over R2.** ext4 is the kernel's, but every block
+  under it is ours. Blocks are 64 KiB extents in write-once objects, and a
+  map says where each one is. A daemon serves them over FUSE. A bug here
+  can damage the whole filesystem, not one file.
+- **Lazy map pages.** A wake loads almost none of the map. A page arrives
+  when something on it is first read or written. So part of the truth is
+  always still in R2, and every shortcut has to wait for it before acting.
+  FIN-933 was a shortcut that didn't wait (below).
+- **A Durable Object chooses the head.** "Current" means the head the
+  platform stored, never the newest object in the bucket. The guest
+  proposes a head; the platform's rules decide whether to take it.
+
+**Why we do it anyway.** Wakes take seconds, not minutes. A snapshot
+restore grows with the disk and has to land on the right host. An FPAC
+wake fetches one checkpoint and one pack beside the agent's own start, at
+any disk size and on any host. A sleep sends the last second of writes,
+not a copy of the disk.
+
+**What guards a restore.**
+
+- **Put-if-absent objects.** Nothing is ever overwritten. Other bytes at
+  one of our names mean another writer, and that life stops (contract.md).
+- **Epoch fencing.** The platform mints each life an epoch. A life writes
+  only under its own, so a container from an older start can't touch the
+  newer life's objects.
+- **The head's rules** (`head::decide`). Only the running life moves the
+  head. Within a life the checkpoint only goes forward, and a clean mark
+  is never lost. The fuzz target `head` holds them to that.
+- **Checksums everywhere.** Each object carries its SHA-256, and each
+  extent its own sum, checked after every fetch and every cache read. A
+  segment must follow the chain: its life, its number, and the header
+  before it. A wrong one fails the read or the open, typed. It never
+  reaches ext4.
+- **The map decides, not a pack** (v0.1.3). A pack is a copy made at one
+  moment. Its entries are checked against the loaded map pages, never
+  trusted alone. Before v0.1.3 a wake after a crash could read a file
+  block as it stood before the crash (FIN-933).
+- **The read-only check.** A platform mounts a disk read-only and compares
+  every file before it trusts a move or a compaction (`fpac mount
+  --read-only`). It changes nothing and refuses a head whose journal needs
+  replaying.
+- **Falling back.** The platform keeps the head before the current life's
+  as `back`, and a start that won't mount goes back to it. A delete pass
+  keeps the last three checkpoints and anything younger than a day.
+- **Tests that crash it on purpose.** The simulator crashes a disk at
+  every step, against a remote that is down, loses answers and returns
+  wrong bytes. Since v0.1.3 it installs packs at every wake, as a mount
+  does. The fuzz targets `restore` (any history of writes, crashes, sleeps
+  and cleaners, then a wake) and `open` (a damaged head) check what a wake
+  reads. On real kernels (krun and Cloudflare), guests are killed
+  mid-write and the next life checks every file, SQLite and git.
+
+**What's still unguarded.**
+
+- **R2 is the one copy.** There is no second region or replica.
+- **A wake before v0.1.3 may already have made FIN-933 permanent.** It
+  could write an old placement into a map page, and no reader can tell
+  that from a real one. A read-only check of a store's metadata finds
+  such pages; it reads no file contents.
+- **The platform is trusted.** A wrong head stored by the platform is the
+  disk's truth. So is a page or pack its checkpoint names: their sums
+  prove the bytes are the ones named, not that the writer was right.
+- **A guest writes what it likes under its own life.** Opens refuse what
+  doesn't fit, typed (FIN-941, FIN-942), except a checkpoint listing more
+  live segments than the limit, which still stops the next checkpoint.
+  And only the store's logic is fuzzed this way, against an in-memory
+  remote. The daemon's threads (a pack range arriving while a page loads
+  and a segment lands) are reasoned about and simulated in order, not
+  fuzzed together.
+- **A crash's head can't be checked read-only.** ext4 won't replay its
+  journal on a read-only device, so the first writable life after a crash
+  is the check.
+- **The platform's cleaner is new.** Compaction and the delete plan are
+  tested in the simulator and on Cloudflare, but the platform runs them in
+  its own Worker, and their tests there are the platform's.
+
 ## The architecture
 
 ```
