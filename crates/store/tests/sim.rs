@@ -1047,17 +1047,49 @@ fn a_page_placing_past_any_segment_is_refused() {
     let sum = format::sha256(&body);
     remote.objects.insert(format::checkpoint_name(c.epoch, c.seq), body);
     platform.head = Some(Head { epoch: 1, checkpoint: Some(fpac_store::CheckpointRef { epoch: 1, seq: c.seq, sum }), clean: true });
-    let mut s = match Store::open(&mut remote, &OpenInfo { epoch: 2, volume_bytes: VOLUME, head: platform.head, seal: None }) {
-        Err(StoreError::Corrupt(why)) => {
-            assert!(why.contains("past any segment's end"), "{why}");
-            return;
-        }
-        Err(e) => panic!("{e}"),
-        Ok(s) => s,
-    };
-    // were it taken, the read that plans from it must not overflow either
-    let r = s.read(&mut remote, &mut MemCache::default(), 0, &mut vec![0u8; EXT]);
-    assert!(matches!(r, Err(StoreError::Corrupt(_))), "{r:?}");
+    let r = Store::open(&mut remote, &OpenInfo { epoch: 2, volume_bytes: VOLUME, head: platform.head, seal: None });
+    assert!(matches!(r, Err(StoreError::Corrupt(ref why)) if why.contains("past any segment's end")), "{:?}", r.err());
+}
+
+// Goal (FIN-942): a page with one placement out of range is refused whole:
+// none of its placements joins the map, so no later read goes by the
+// others. Method: as above, the out-of-range placement on the page's
+// second extent and the page left out of the boot's (the open succeeds);
+// a read of the first extent loads the page and is refused, twice.
+#[test]
+fn a_page_with_one_bad_placement_is_refused_whole() {
+    let mut remote = SimRemote::new(35, CALM);
+    let mut platform = Platform { head: None, running: 0 };
+    let mut life = open(&mut remote, &mut platform, 1, BTreeMap::new(), u64::MAX);
+    life.post_head().unwrap();
+    for e in [0u64, 1] {
+        life.store.write(life.remote, &mut life.cache, e, 0, &content(e)).unwrap();
+    }
+    life.sleep(&mut Rng(3)).unwrap();
+    drop(life);
+    let cr = platform.head.unwrap().checkpoint.unwrap();
+    let mut c = format::decode_checkpoint(&remote.objects[&format::checkpoint_name(cr.epoch, cr.seq)]).unwrap();
+    let pr = c.pages.iter_mut().find(|p| p.page == 0).unwrap();
+    let pname = fpac_store::page_name(pr);
+    let (page, mut entries) = format::decode_page(&remote.objects[&pname]).unwrap();
+    assert_eq!(entries[1].0, 1, "the page's second entry is extent 1");
+    entries[1].1.offset = u32::MAX - 100;
+    let body = format::encode_page(page, &entries);
+    pr.sum = format::sha256(&body);
+    remote.objects.insert(pname, body);
+    c.boot_pages.clear();
+    c.pack = None;
+    c.seq += 1;
+    let body = format::encode_checkpoint(&c);
+    let sum = format::sha256(&body);
+    remote.objects.insert(format::checkpoint_name(c.epoch, c.seq), body);
+    platform.head = Some(Head { epoch: 1, checkpoint: Some(fpac_store::CheckpointRef { epoch: 1, seq: c.seq, sum }), clean: true });
+    let mut s = Store::open(&mut remote, &OpenInfo { epoch: 2, volume_bytes: VOLUME, head: platform.head, seal: None }).expect("no page loaded at the open");
+    let mut cache = MemCache::default();
+    for _ in 0..2 {
+        let r = s.read(&mut remote, &mut cache, 0, &mut vec![0u8; EXT]);
+        assert!(matches!(r, Err(StoreError::Corrupt(ref why)) if why.contains("past any segment's end")), "{r:?}");
+    }
 }
 
 // Goal: a sealed disk opens only with its key: another key, another

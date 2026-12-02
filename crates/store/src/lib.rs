@@ -474,13 +474,15 @@ impl Store {
             return Err(StoreError::Corrupt(format!("{pname} is page {page}")));
         }
         // every placement checked before any joins the map: an image lies
-        // within a segment the checkpoint lists, and within an object the
-        // route takes (a read plans its neighbours from these offsets)
+        // within a segment the checkpoint lists, and within a segment's
+        // largest (SEGMENT_BYTES_MAX, which holds its header and every
+        // image, plain or sealed): a read plans its neighbours, and the
+        // cleaner a segment's run, from these offsets
         for (i, loc) in &entries {
             if !loc.is_zero() && !self.segments.contains_key(&loc.seg) {
                 return Err(StoreError::Corrupt(format!("{pname} names a segment its checkpoint does not list")));
             }
-            if u64::from(loc.offset) + u64::from(self.stride()) > fpac_remote::limits::OBJECT_BYTES_MAX {
+            if u64::from(loc.offset) + u64::from(self.stride()) > SEGMENT_BYTES_MAX {
                 return Err(StoreError::Corrupt(format!("{pname} places an extent past any segment's end")));
             }
             if u64::from(page) * PAGE_EXTENTS as u64 + u64::from(*i) >= self.extents() {
