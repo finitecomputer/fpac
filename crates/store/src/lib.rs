@@ -411,6 +411,13 @@ impl Store {
             s.applied_end = c.end;
             s.pack = c.pack;
             s.crash_pack = c.crash_pack;
+            // until the packs' headers say which pages their extents are on
+            // (`pack_header`), the pages the checkpoint named for them: it
+            // named them among its boot's pages, so the life's checkpoints
+            // keep naming them even if a header never arrives
+            if c.pack.is_some() || c.crash_pack.is_some() {
+                s.pack_pages = c.boot_pages.iter().copied().collect();
+            }
             s.checkpoint = Some(c);
             s.checkpoint_ref = Some(cr);
         }

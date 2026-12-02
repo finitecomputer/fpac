@@ -1269,6 +1269,12 @@ const PAGE2: std::ops::Range<u64> = 8192..8202;
 /// checkpoint is the head, and it still names the first life's pack.
 /// Answers the model after the crash.
 fn rewritten_after_a_checkpoint(remote: &mut SimRemote, platform: &mut Platform) -> BTreeMap<u64, Vec<u8>> {
+    rewritten_after_a_checkpoint_with(remote, platform, true)
+}
+
+/// The same, the second life's packs installed (as a mount does) or not
+/// (a mount whose fetch of its packs' heads failed).
+fn rewritten_after_a_checkpoint_with(remote: &mut SimRemote, platform: &mut Platform, second_installs: bool) -> BTreeMap<u64, Vec<u8>> {
     let mut life = open(remote, platform, 1, BTreeMap::new(), u64::MAX);
     life.post_head().unwrap();
     for (e, seed) in [(P0, 1u64), (ONCE, 2), (TWICE, 3), (KEPT, 4)] {
@@ -1286,7 +1292,9 @@ fn rewritten_after_a_checkpoint(remote: &mut SimRemote, platform: &mut Platform)
     life.sleep(&mut Rng(3)).unwrap();
     let exp = life.model.after_crash(life.remote);
     let mut life = open(remote, platform, 2, exp, u64::MAX);
-    assert!(install_packs(&mut life) >= 14, "the pack holds the first life's files");
+    if second_installs {
+        assert!(install_packs(&mut life) >= 14, "the pack holds the first life's files");
+    }
     life.post_head().unwrap();
     life.read_check(P0).unwrap();
     life.store.stop_boot();
@@ -1344,22 +1352,27 @@ fn a_crash_wake_never_takes_an_older_packed_copy() {
 // FIN-933's disk; the wake installs its packs; the extents no life
 // rewrote, and the one the crash pack holds, are in the cache and read
 // with no ranged get.
+// The same when the crashed life never read its pack's header (its
+// mount's fetch of it failed): its checkpoint names the pages its own
+// opened checkpoint named for that pack.
 #[test]
 fn a_crash_wake_still_takes_its_packs_unchanged_extents() {
-    let mut remote = SimRemote::new(26, CALM);
-    let mut platform = Platform { head: None, running: 0 };
-    let exp = rewritten_after_a_checkpoint(&mut remote, &mut platform);
-    let mut life = open(&mut remote, &mut platform, 3, exp, u64::MAX);
-    install_packs(&mut life);
-    let from_packs = [P0, KEPT, PAGE2.end - 1, TWICE];
-    for e in from_packs {
-        assert!(life.store.is_cached(e), "extent {e} comes from a pack");
+    for second_installs in [true, false] {
+        let mut remote = SimRemote::new(26, CALM);
+        let mut platform = Platform { head: None, running: 0 };
+        let exp = rewritten_after_a_checkpoint_with(&mut remote, &mut platform, second_installs);
+        let mut life = open(&mut remote, &mut platform, 3, exp, u64::MAX);
+        install_packs(&mut life);
+        let from_packs = [P0, KEPT, PAGE2.end - 1, TWICE];
+        for e in from_packs {
+            assert!(life.store.is_cached(e), "extent {e} comes from a pack (the crashed life read its pack: {second_installs})");
+        }
+        let gets = life.remote.gets;
+        for e in from_packs {
+            life.read_check(e).unwrap();
+        }
+        assert_eq!(life.remote.gets, gets, "no miss for what the packs hold");
     }
-    let gets = life.remote.gets;
-    for e in from_packs {
-        life.read_check(e).unwrap();
-    }
-    assert_eq!(life.remote.gets, gets, "no miss for what the packs hold");
 }
 
 // Goal (FIN-933): an older packed copy never reaches a map page. A wake
