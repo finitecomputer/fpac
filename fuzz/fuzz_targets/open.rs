@@ -243,14 +243,16 @@ fuzz_target!(|data: &[u8]| {
         }
     }
     // what the change may move: placements made whole are the writer's
-    // word (a page, a checkpoint, a segment header whose entries now
-    // differ), but bytes still under an extent's own sum never are, so
+    // word (a page, a checkpoint, a segment header that now says anything
+    // else), but bytes still under an extent's own sum never are, so
     // every read of them must be the disk's bytes or refused. A pack
     // places nothing (FIN-933): whatever it holds, reads are the disk's
     let kind = name.split('/').nth(1).and_then(|n| n.chars().next());
     let placed_anew = made_whole
         && match kind {
-            Some('s') => format::decode_segment_header(&b).is_ok_and(|h| format::decode_segment_header(&before).map_or(true, |o| o.entries != h.entries)),
+            // any field of a segment's header made whole (its entries, which
+            // cut it ends, the link it follows) moves what a replay applies
+            Some('s') => format::decode_segment_header(&b).is_ok_and(|h| format::decode_segment_header(&before).map_or(true, |o| format::SegmentHeader { seal: h.seal, ..o } != h)),
             Some('p') => false,
             _ => true,
         };
