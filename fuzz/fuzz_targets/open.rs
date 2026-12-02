@@ -6,18 +6,20 @@
 //! sleeps (a boot pack), the next rewrites some of it, takes a periodic
 //! checkpoint (a crash pack), writes more (segments after it) and
 //! crashes. Each run then changes one of its objects (bytes flipped, cut
-//! short or grown), and may make it whole again the way its writer would
-//! have: its own seal recomputed, and what names it (the checkpoint for a
-//! page or a pack, the platform's head for the checkpoint) updated. A
-//! guest can do that much: it puts what it likes under its own life and
-//! posts its own head.
+//! short or grown), and may recompute its own seal and update what names
+//! it (the checkpoint for a page or a pack, the platform's head for the
+//! checkpoint), as a writer of that object could.
 //!
 //! Invariants:
 //! - no damaged object panics the store: an open, a pack's install, a
 //!   read, a later life's writes, checkpoint and sleep, and a cleaner each
 //!   answer or refuse with a typed error;
-//! - an object damaged under its seal (not made whole again) never
-//!   reaches a reader: whatever reads, reads the disk's own bytes.
+//! - damage still under a seal or an extent's own sum never reaches a
+//!   reader: whatever reads, reads the disk's own bytes (only placements
+//!   made whole again, which are their writer's word, may move a read);
+//! - a pack places nothing and is a copy the disk can do without: one
+//!   damaged in any way, made whole again or not, changes no read and
+//!   fails neither the open nor any read.
 
 #![no_main]
 
@@ -240,10 +242,29 @@ fuzz_target!(|data: &[u8]| {
             r.0.insert(cname, body);
         }
     }
+    // what the change may move: placements made whole are the writer's
+    // word (a page, a checkpoint, a segment header whose entries now
+    // differ), but bytes still under an extent's own sum never are, so
+    // every read of them must be the disk's bytes or refused. A pack
+    // places nothing (FIN-933): whatever it holds, reads are the disk's
+    let kind = name.split('/').nth(1).and_then(|n| n.chars().next());
+    let placed_anew = made_whole
+        && match kind {
+            Some('s') => format::decode_segment_header(&b).is_ok_and(|h| format::decode_segment_header(&before).map_or(true, |o| o.entries != h.entries)),
+            Some('p') => false,
+            _ => true,
+        };
+    // and a pack is a copy the disk can do without: the open goes on, and
+    // every read answers
+    let optional = kind == Some('p');
     r.0.insert(name.clone(), b);
 
     // a wake (or a read-only mount): the open, its packs, every extent
-    let Ok(mut s) = Store::open(&mut r, &OpenInfo { epoch: 3, volume_bytes: VOLUME, head: Some(head), seal: None }) else { return };
+    let mut s = match Store::open(&mut r, &OpenInfo { epoch: 3, volume_bytes: VOLUME, head: Some(head), seal: None }) {
+        Ok(s) => s,
+        Err(e) if optional => panic!("a damaged pack ({name}) failed the open: {e}"),
+        Err(_) => return,
+    };
     let mut c = MemCache::default();
     for (pname, pr) in [s.pack_to_fetch(), s.crash_pack_to_fetch()].into_iter().flatten() {
         let mut ph = vec![0u8; fpac_store::pack_head_fetch_bytes(false)];
@@ -262,10 +283,13 @@ fuzz_target!(|data: &[u8]| {
     let mut buf = vec![0u8; EXT];
     for i in 0..24 {
         let e = extent(i);
-        if s.read(&mut r, &mut c, e, &mut buf).is_ok() && !made_whole {
-            // damaged under its seal: the open refused it, or a read never
-            // sees it
-            assert!(buf == model[&e], "extent {e} reads other bytes than the disk holds; {name} was damaged under its seal");
+        match s.read(&mut r, &mut c, e, &mut buf) {
+            // damaged under its seal or its extents' sums: refused, or never
+            // seen by a read
+            Ok(()) if !placed_anew => assert!(buf == model[&e], "extent {e} reads other bytes than the disk holds; {name} was damaged"),
+            Ok(()) => {}
+            Err(e) if optional => panic!("a damaged pack ({name}) failed a read: {e}"),
+            Err(_) => {}
         }
     }
     // a later life's turn on it: writes, its head, a checkpoint, a sleep
