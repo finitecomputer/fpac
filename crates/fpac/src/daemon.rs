@@ -918,8 +918,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Two lives: the first writes in both pages and sleeps clean; the
-    /// second opens with neither page loaded and writes in the second,
+    /// Two lives: the first writes in both pages and sleeps clean, its
+    /// pack empty; the second opens with neither page loaded and writes in
+    /// the second,
     /// which its sleep's checkpoint must load. Answers the second life,
     /// its first segments landed (as its last turn begins), and the dir.
     fn second_life(name: &str) -> (std::path::PathBuf, Arc<Folder>, Arc<Disk>, Progress) {
@@ -929,7 +930,20 @@ mod tests {
         let (first, disk, _) = life(Folder::new(&dir, "disk", 1), &dir);
         write(&disk, IN_PAGE_0, 0xa1);
         write(&disk, IN_PAGE_1, 0xa2);
-        flush::last(&disk, &Progress::default()).unwrap();
+        // landed, then dropped from the cache (as a bounded cache drops
+        // them), so the sleep packs neither: a pack's pages are the next
+        // open's (FIN-933), and this second life must open with none
+        let p = Progress::default();
+        flush::first_head(&disk, &p).unwrap();
+        flush::flush_once(&disk, &p).unwrap();
+        {
+            let mut g = disk.inner.lock().unwrap();
+            let crate::disk::Inner { store, cache } = &mut *g;
+            for e in [IN_PAGE_0, IN_PAGE_1] {
+                assert!(store.evict(cache, e).unwrap(), "extent {e} is clean");
+            }
+        }
+        flush::last(&disk, &p).unwrap();
         assert!(first.head.lock().unwrap().is_some_and(|h| h.clean), "the first life slept clean");
         let (second, disk, _) = life(first.next_life(2), &dir);
         write(&disk, IN_PAGE_1, 0xb2);

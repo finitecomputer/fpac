@@ -69,6 +69,10 @@ pub struct Compacted {
 pub fn compact(remote: &mut dyn RemoteGate, info: &OpenInfo, sizes: &BTreeMap<SegId, u64>, budget: u64, mut post: impl FnMut(&Head) -> bool) -> Result<Compacted, StoreError> {
     assert!(budget <= COMPACT_BYTES_MAX);
     let mut s = Store::open(remote, info)?;
+    // the cleaner has no boot of its own: its checkpoints name the pages
+    // the disk's next open loads as the last boot's did, so that wake
+    // checks its pack against them (a pack places nothing by itself)
+    s.boot_pages = s.checkpoint.as_ref().map(|c| c.boot_pages.iter().copied().collect()).unwrap_or_default();
     let mut cache = MemCache::default();
     // this life's head first, as every life's
     let (objs, head) = s.prepare_head();
