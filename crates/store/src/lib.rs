@@ -300,10 +300,20 @@ pub struct Store {
     /// them: a wake after a crash fetches the newest of them beside its
     /// mount (`replay_fetches`).
     replayed: Vec<u64>,
-    /// The map pages this boot touched, and those its packs' extents are
-    /// on (at most BOOT_PAGES_MAX): its checkpoints name them for the next
-    /// open's round, which checks the packs against them.
+    /// The map pages this boot touched (at most BOOT_PAGES_MAX): its
+    /// checkpoints name them for the next open's round.
     boot_pages: BTreeSet<u32>,
+    /// The map pages the extents of the boot pack and of the crash pack
+    /// this life's checkpoints name are on (FIN-933): those checkpoints
+    /// name them among the boot's pages, so the next open loads them in
+    /// its round and checks the packs against them. Known for a pack this
+    /// life built, and for one it opened once its header is read
+    /// (`pack_header`).
+    pack_pages: BTreeSet<u32>,
+    crash_pack_pages: BTreeSet<u32>,
+    /// The last pack this life built, by its number, and its pages: they
+    /// become the pack's or the crash pack's when it lands.
+    built_pack_pages: Option<(u64, BTreeSet<u32>)>,
     /// Extents this life's cuts carried, the most recent last (each once):
     /// what the next boot is likely to read that this boot did not (a
     /// database's pages, a log's tail).
@@ -369,6 +379,9 @@ impl Store {
             boot: Vec::new(),
             boot_seen: BTreeSet::new(),
             boot_pages: BTreeSet::new(),
+            pack_pages: BTreeSet::new(),
+            crash_pack_pages: BTreeSet::new(),
+            built_pack_pages: None,
             replayed: Vec::new(),
             written: std::collections::VecDeque::new(),
             rewritten: std::collections::VecDeque::new(),
@@ -1280,7 +1293,20 @@ impl Store {
         }
         let segments: Vec<(SegId, Sum)> = live.iter().map(|id| (*id, *self.segments.get(id).expect("every mapped segment's seal is known"))).collect();
         assert!(segments.len() <= LIVE_SEGMENTS_MAX as usize, "live segments past their limit: the cleaner's compaction is P5's");
-        let boot_pages: Vec<u32> = self.boot_pages.iter().copied().filter(|p| pages.contains_key(p)).collect();
+        // the boot's own pages first, then those that check the packs this
+        // checkpoint names: the crash pack's, then the boot pack's (at most
+        // BOOT_PAGES_MAX in all; past it, a packed extent is read as a
+        // miss instead)
+        let mut boot_pages: BTreeSet<u32> = self.boot_pages.iter().copied().filter(|p| pages.contains_key(p)).collect();
+        for p in self.crash_pack_pages.iter().chain(&self.pack_pages) {
+            if boot_pages.len() == BOOT_PAGES_MAX as usize {
+                break;
+            }
+            if pages.contains_key(p) {
+                boot_pages.insert(*p);
+            }
+        }
+        let boot_pages: Vec<u32> = boot_pages.into_iter().collect();
         let c = Checkpoint { epoch: self.epoch, seq, end: self.applied_end, volume_bytes: self.volume_bytes, pack: self.pack, crash_pack: self.crash_pack, pages: pages.into_values().collect(), boot_pages, segments };
         // a sealed disk's checkpoint is readable and authenticated, not
         // sealed: what it names is the platform's cleaner's to read
@@ -1328,6 +1354,16 @@ impl Store {
     /// The crash pack landed: the next checkpoint names it.
     pub fn crash_pack_landed(&mut self, pr: PackRef) {
         self.crash_pack = Some(pr);
+        self.crash_pack_pages = self.landed_pack_pages(pr);
+    }
+
+    /// The pages of a pack this life built, as it lands.
+    fn landed_pack_pages(&mut self, pr: PackRef) -> BTreeSet<u32> {
+        assert_eq!(pr.epoch, self.epoch, "a pack this life built");
+        match self.built_pack_pages.take() {
+            Some((seq, pages)) if seq == pr.seq => pages,
+            _ => BTreeSet::new(),
+        }
     }
 
     /// A pack of `order`'s extents, each once, each clean in the cache
@@ -1359,16 +1395,9 @@ impl Store {
         if images.is_empty() {
             return Ok(None);
         }
-        // the next open loads the pages that check the pack's extents, in
-        // its one round: a pack places nothing by itself (`pack_install`).
-        // The boot's own pages first; past BOOT_PAGES_MAX an extent is
-        // read as a miss instead
-        for (e, _, _) in &images {
-            if self.boot_pages.len() == BOOT_PAGES_MAX as usize {
-                break;
-            }
-            self.boot_pages.insert(page_of(*e));
-        }
+        // the pages that check its extents, for the checkpoints that name
+        // it once it lands: a pack places nothing by itself (`pack_install`)
+        self.built_pack_pages = Some((seq, images.iter().map(|(e, _, _)| page_of(*e)).collect()));
         let refs: Vec<(u64, Loc, &[u8])> = images.iter().map(|(e, l, b)| (*e, *l, b.as_slice())).collect();
         let name = format::pack_name(self.epoch, seq);
         let (body, header_sum) = match &self.seal {
@@ -1388,8 +1417,10 @@ impl Store {
     /// The pack landed: the next checkpoint names it.
     pub fn pack_landed(&mut self, pr: PackRef) {
         self.pack = Some(pr);
+        self.pack_pages = self.landed_pack_pages(pr);
         // a sleep's pack holds what it wrote: no crash pack after it
         self.crash_pack = None;
+        self.crash_pack_pages.clear();
     }
 
     /// The pack this life opened with, if any: fetch its header
@@ -1406,8 +1437,10 @@ impl Store {
     }
 
     /// The pack's header, checked against the checkpoint's record of it:
-    /// where its extents are in the object, and how far apart.
-    pub fn pack_header(&self, name: &str, pr: &PackRef, prefix: &[u8]) -> Result<PackView, StoreError> {
+    /// where its extents are in the object, and how far apart. The pages
+    /// of a pack this life opened with, while its checkpoints still name
+    /// it, are named among their boot pages from then on.
+    pub fn pack_header(&mut self, name: &str, pr: &PackRef, prefix: &[u8]) -> Result<PackView, StoreError> {
         let bad = |e: format::FormatError| StoreError::Corrupt(format!("{name}: {e}"));
         let (header, sum, images_at, stride) = match &self.seal {
             Some(s) => {
@@ -1424,6 +1457,14 @@ impl Store {
         };
         if sum != pr.header_sum {
             return Err(StoreError::Corrupt(format!("{name} is not the pack its checkpoint names")));
+        }
+        let extents = self.extents();
+        let pages: BTreeSet<u32> = header.entries.iter().filter(|(e, _)| *e < extents).map(|(e, _)| page_of(*e)).collect();
+        if self.pack == Some(*pr) && self.opened.pack == Some(*pr) {
+            self.pack_pages.clone_from(&pages);
+        }
+        if self.crash_pack == Some(*pr) && self.opened.crash_pack == Some(*pr) {
+            self.crash_pack_pages = pages;
         }
         Ok(PackView { header, name: name.to_string(), images_at: images_at as u64, stride: u64::from(stride) })
     }

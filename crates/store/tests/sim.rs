@@ -1336,6 +1336,32 @@ fn a_crash_wake_never_takes_an_older_packed_copy() {
     }
 }
 
+// Goal: a crash wake still takes from its packs every extent they hold
+// that the disk has not rewritten since: the periodic checkpoint that is
+// its head names the pages of the pack it carries (the life opened with
+// it), not only those of its own crash pack, so the open loads them in its
+// round and the pack's entries are checked, not left to misses. Method:
+// FIN-933's disk; the wake installs its packs; the extents no life
+// rewrote, and the one the crash pack holds, are in the cache and read
+// with no ranged get.
+#[test]
+fn a_crash_wake_still_takes_its_packs_unchanged_extents() {
+    let mut remote = SimRemote::new(26, CALM);
+    let mut platform = Platform { head: None, running: 0 };
+    let exp = rewritten_after_a_checkpoint(&mut remote, &mut platform);
+    let mut life = open(&mut remote, &mut platform, 3, exp, u64::MAX);
+    install_packs(&mut life);
+    let from_packs = [P0, KEPT, PAGE2.end - 1, TWICE];
+    for e in from_packs {
+        assert!(life.store.is_cached(e), "extent {e} comes from a pack");
+    }
+    let gets = life.remote.gets;
+    for e in from_packs {
+        life.read_check(e).unwrap();
+    }
+    assert_eq!(life.remote.gets, gets, "no miss for what the packs hold");
+}
+
 // Goal (FIN-933): an older packed copy never reaches a map page. A wake
 // that took one kept it as the extent's placement, and the next
 // checkpoint of that page wrote it down: the disk then held the old bytes
@@ -1799,7 +1825,7 @@ fn a_new_disks_first_pack_holds_its_boots_files() {
     }
     life.sleep(&mut Rng(4)).unwrap();
     let exp = life.model.after_crash(life.remote);
-    let life = open(&mut remote, &mut platform, 2, exp, u64::MAX);
+    let mut life = open(&mut remote, &mut platform, 2, exp, u64::MAX);
     let (name, pr) = life.store.pack_to_fetch().expect("a pack");
     let mut head = vec![0u8; fpac_store::PACK_HEAD_FETCH_BYTES];
     let n = life.remote.get_range(&name, 0, &mut head).unwrap().unwrap();
