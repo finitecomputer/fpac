@@ -300,8 +300,9 @@ pub struct Store {
     /// them: a wake after a crash fetches the newest of them beside its
     /// mount (`replay_fetches`).
     replayed: Vec<u64>,
-    /// The map pages this boot touched (at most BOOT_PAGES_MAX): its
-    /// checkpoints name them for the next open's round.
+    /// The map pages this boot touched, and those its packs' extents are
+    /// on (at most BOOT_PAGES_MAX): its checkpoints name them for the next
+    /// open's round, which checks the packs against them.
     boot_pages: BTreeSet<u32>,
     /// Extents this life's cuts carried, the most recent last (each once):
     /// what the next boot is likely to read that this boot did not (a
@@ -1358,6 +1359,16 @@ impl Store {
         if images.is_empty() {
             return Ok(None);
         }
+        // the next open loads the pages that check the pack's extents, in
+        // its one round: a pack places nothing by itself (`pack_install`).
+        // The boot's own pages first; past BOOT_PAGES_MAX an extent is
+        // read as a miss instead
+        for (e, _, _) in &images {
+            if self.boot_pages.len() == BOOT_PAGES_MAX as usize {
+                break;
+            }
+            self.boot_pages.insert(page_of(*e));
+        }
         let refs: Vec<(u64, Loc, &[u8])> = images.iter().map(|(e, l, b)| (*e, *l, b.as_slice())).collect();
         let name = format::pack_name(self.epoch, seq);
         let (body, header_sum) = match &self.seal {
@@ -1430,6 +1441,13 @@ impl Store {
     /// Installs a fetched range of the pack: each extent whose sum the map
     /// still names, and whose bytes check out, goes to the cache as clean.
     /// Answers how many were installed.
+    ///
+    /// The map decides, never the pack (FIN-933): a pack is a copy made at
+    /// one moment, and the checkpoints after it carry it while the disk
+    /// moves on. An extent whose map page is not loaded is left to its
+    /// read, which loads the page first. A sleep's checkpoint names its
+    /// pack's pages among the boot's, so the next open loads them in its
+    /// round and the pack's extents are checked against them.
     pub fn pack_install(&mut self, cache: &mut dyn CacheGate, v: &PackView, offset: u64, bytes: &[u8]) -> Result<u32, StoreError> {
         assert!(offset >= v.images_at && (offset - v.images_at).is_multiple_of(v.stride));
         let first = ((offset - v.images_at) / v.stride) as usize;
@@ -1437,14 +1455,10 @@ impl Store {
         let mut plain = vec![0u8; EXTENT_BYTES as usize];
         for (i, got) in bytes.chunks_exact(v.stride as usize).enumerate() {
             let Some(&(e, loc)) = v.header.entries.get(first + i) else { break };
-            // the map's placement if it has one (a replay is newer than the
-            // pack); else, where its page is not loaded, the pack's (it is
-            // the checkpoint's, sealed by the header's sum it names)
-            let wanted = !self.local.contains_key(&e)
-                && match self.map.get(&e) {
-                    Some(l) => !l.is_zero() && l.sum == loc.sum,
-                    None => self.unloaded.contains_key(&page_of(e)) && self.segments.contains_key(&loc.seg) && e < self.extents(),
-                };
+            // only where the map places the extent with the pack's sum (a
+            // replay, a landing and a loaded page are all newer than the
+            // pack)
+            let wanted = !self.local.contains_key(&e) && self.map.get(&e).is_some_and(|l| !l.is_zero() && l.sum == loc.sum);
             if !wanted {
                 continue;
             }
@@ -1461,7 +1475,6 @@ impl Store {
                 None if format::sum64(got) == loc.sum => got,
                 None => continue,
             };
-            self.map.entry(e).or_insert(loc);
             match cache.write(e, image) {
                 Ok(()) => {
                     self.set_local(e, Some(Local::Clean));
