@@ -402,6 +402,11 @@ impl Store {
             // the head life's segments after the chain's end the
             // checkpoint covers (none of them, if it ends in another life)
             if c.end.epoch == head.epoch {
+                // a number no life reaches is a checkpoint's damage (or a
+                // guest's), refused here: the replay counts on from it
+                if c.end.seq > fpac_remote::limits::HEAD_NUMBER_MAX {
+                    return Err(StoreError::Corrupt(format!("{} ends at segment {}, past any a life writes", format::checkpoint_name(cr.epoch, cr.seq), c.end.seq)));
+                }
                 first_seq = c.end.seq + 1;
             }
             remote.prefetch(&Self::open_asks(&c, head.epoch, if head.clean { None } else { Some(first_seq) }, s.seal.is_some()));
@@ -489,15 +494,24 @@ impl Store {
         if page != pr.page {
             return Err(StoreError::Corrupt(format!("{pname} is page {page}")));
         }
-        for (i, loc) in entries {
+        // every placement checked before any joins the map: an image lies
+        // within a segment the checkpoint lists, and within a segment's
+        // largest (SEGMENT_BYTES_MAX, which holds its header and every
+        // image, plain or sealed): a read plans its neighbours, and the
+        // cleaner a segment's run, from these offsets
+        for (i, loc) in &entries {
             if !loc.is_zero() && !self.segments.contains_key(&loc.seg) {
                 return Err(StoreError::Corrupt(format!("{pname} names a segment its checkpoint does not list")));
             }
-            let extent = u64::from(page) * PAGE_EXTENTS as u64 + u64::from(i);
-            if extent >= self.extents() {
+            if u64::from(loc.offset) + u64::from(self.stride()) > SEGMENT_BYTES_MAX {
+                return Err(StoreError::Corrupt(format!("{pname} places an extent past any segment's end")));
+            }
+            if u64::from(page) * PAGE_EXTENTS as u64 + u64::from(*i) >= self.extents() {
                 return Err(StoreError::Corrupt(format!("{pname} maps an extent past the volume")));
             }
-            self.map.entry(extent).or_insert(loc);
+        }
+        for (i, loc) in entries {
+            self.map.entry(u64::from(page) * PAGE_EXTENTS as u64 + u64::from(i)).or_insert(loc);
         }
         self.unloaded.remove(&pr.page);
         Ok(())
