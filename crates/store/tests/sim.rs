@@ -998,6 +998,70 @@ fn a_cleaner_stopped_anywhere_leaves_a_disk_that_opens() {
     }
 }
 
+// Goal: a segment that maps an extent past the volume this life was given
+// is refused at the open, typed, never an assertion that stops the
+// process: a disk given a smaller volume than it was written with, or a
+// guest that wrote such a segment under its own life (it may put anything
+// there), is corrupt to the open that replays it. Method: a first life
+// on twice the volume writes past the smaller one and crashes (no
+// checkpoint, so the open's volume check does not see it); the next open
+// on the smaller volume. Then the same after a checkpoint: a life on the
+// smaller volume sleeps, the next on twice it writes past it and
+// crashes, and an open on the smaller one replays it.
+#[test]
+fn a_segment_past_the_volume_is_refused_at_the_open() {
+    for checkpointed in [false, true] {
+        let mut remote = SimRemote::new(31, CALM);
+        let mut platform = Platform { head: None, running: 0 };
+        let past = VOLUME / EXTENT_BYTES as u64 + 5;
+        let mut epoch = 1;
+        if checkpointed {
+            let mut life = open(&mut remote, &mut platform, epoch, BTreeMap::new(), u64::MAX);
+            life.post_head().unwrap();
+            life.store.write(life.remote, &mut life.cache, 3, 0, &content(1)).unwrap();
+            life.sleep(&mut Rng(3)).unwrap();
+            epoch += 1;
+        }
+        let mut life = open_sized(&mut remote, &mut platform, epoch, BTreeMap::new(), u64::MAX, 2 * VOLUME);
+        life.post_head().unwrap();
+        for e in [4, past] {
+            life.store.write(life.remote, &mut life.cache, e, 0, &content(e)).unwrap();
+        }
+        life.flush().unwrap();
+        life.land_all(&mut Rng(3)).unwrap();
+        // a crash; the next open is given the smaller volume
+        drop(life);
+        platform.running = epoch + 1;
+        let r = Store::open(&mut remote, &OpenInfo { epoch: epoch + 1, volume_bytes: VOLUME, head: platform.head, seal: None });
+        assert!(matches!(r, Err(StoreError::Corrupt(ref why)) if why.contains("past the volume")), "checkpointed {checkpointed}: {:?}", r.err());
+    }
+}
+
+// Goal: a cut that never finished is left out at the open, whatever it
+// maps, as before: only a whole cut past the volume is refused. Method: a
+// life on twice the volume writes 200 extents past the smaller one in one
+// cut (two segments), only the first lands, and it crashes; an open on the
+// smaller volume replays nothing and opens.
+#[test]
+fn an_unfinished_cut_past_the_volume_is_left_out() {
+    let mut remote = SimRemote::new(32, CALM);
+    let mut platform = Platform { head: None, running: 0 };
+    let past = VOLUME / EXTENT_BYTES as u64 + 5;
+    let mut life = open_sized(&mut remote, &mut platform, 1, BTreeMap::new(), u64::MAX, 2 * VOLUME);
+    life.post_head().unwrap();
+    for e in past..past + 200 {
+        life.store.write(life.remote, &mut life.cache, e, 0, &content(e)).unwrap();
+    }
+    life.flush().unwrap();
+    assert!(life.build_one().unwrap(), "the cut's first segment");
+    life.land_one(&mut Rng(3)).unwrap();
+    assert!(life.remote.objects.contains_key("e1/s1") && !life.remote.objects.contains_key("e1/s2"), "only the first segment landed");
+    drop(life);
+    platform.running = 2;
+    let s = Store::open(&mut remote, &OpenInfo { epoch: 2, volume_bytes: VOLUME, head: platform.head, seal: None }).expect("an unfinished cut is left out");
+    assert_eq!(s.opened().replayed, 0);
+}
+
 // Goal: a sealed disk opens only with its key: another key, another
 // disk's name, or no key at all is refused at the open, before any read.
 // Method: a sealed life that writes and sleeps; three opens of it.
