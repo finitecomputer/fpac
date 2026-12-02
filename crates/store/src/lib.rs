@@ -613,6 +613,11 @@ impl Store {
             if h.id != (SegId { epoch, seq }) || h.base != expected_base {
                 return Err(StoreError::Corrupt(format!("{name} does not follow the chain")));
             }
+            // a segment is the bytes of a life that may have been given
+            // another volume, or a guest's own: refused here, not asserted
+            if h.entries.iter().any(|e| e.extent >= self.extents()) {
+                return Err(StoreError::Corrupt(format!("{name} maps an extent past the volume")));
+            }
             let last = h.last_of_cut;
             group.push(h);
             if last {
