@@ -986,6 +986,80 @@ fn a_cleaner_stopped_anywhere_leaves_a_disk_that_opens() {
     }
 }
 
+// Goal (FIN-942): a checkpoint whose end names a segment number no life
+// reaches (its sums whole: a guest may write and name such a checkpoint)
+// is refused at the open, typed, not overflowed. Method: a life writes and
+// takes a checkpoint; that checkpoint written again with its end at
+// u64::MAX, and the head pointed at it; an open.
+#[test]
+fn a_checkpoint_past_any_segment_number_is_refused() {
+    let mut remote = SimRemote::new(33, CALM);
+    let mut platform = Platform { head: None, running: 0 };
+    let mut life = open(&mut remote, &mut platform, 1, BTreeMap::new(), u64::MAX);
+    life.post_head().unwrap();
+    life.store.write(life.remote, &mut life.cache, 3, 0, &content(1)).unwrap();
+    life.flush().unwrap();
+    life.land_all(&mut Rng(3)).unwrap();
+    life.checkpoint().unwrap();
+    drop(life);
+    let cr = platform.head.unwrap().checkpoint.unwrap();
+    let mut c = format::decode_checkpoint(&remote.objects[&format::checkpoint_name(cr.epoch, cr.seq)]).unwrap();
+    assert_eq!(c.end.epoch, 1, "its end is the head life's");
+    c.end.seq = u64::MAX;
+    c.seq += 1;
+    let body = format::encode_checkpoint(&c);
+    let sum = format::sha256(&body);
+    remote.objects.insert(format::checkpoint_name(c.epoch, c.seq), body);
+    platform.head = Some(Head { epoch: 1, checkpoint: Some(fpac_store::CheckpointRef { epoch: 1, seq: c.seq, sum }), clean: false });
+    let r = Store::open(&mut remote, &OpenInfo { epoch: 2, volume_bytes: VOLUME, head: platform.head, seal: None });
+    assert!(matches!(r, Err(StoreError::Corrupt(ref why)) if why.contains("past any a life writes")), "{:?}", r.err());
+}
+
+// Goal (FIN-942): a map page that places an extent past the end of any
+// object a segment can be (its sums whole) is refused when it is
+// installed, typed, never overflowed when a read plans the extents after
+// it. Method: a life writes two neighbouring extents and sleeps; its page
+// written again with the first placed at u32::MAX - 100, and its
+// checkpoint and the head with it; an open (it loads the boot's page).
+#[test]
+fn a_page_placing_past_any_segment_is_refused() {
+    let mut remote = SimRemote::new(34, CALM);
+    let mut platform = Platform { head: None, running: 0 };
+    let mut life = open(&mut remote, &mut platform, 1, BTreeMap::new(), u64::MAX);
+    life.post_head().unwrap();
+    for e in [0u64, 1] {
+        life.store.write(life.remote, &mut life.cache, e, 0, &content(e)).unwrap();
+    }
+    life.sleep(&mut Rng(3)).unwrap();
+    drop(life);
+    let cr = platform.head.unwrap().checkpoint.unwrap();
+    let mut c = format::decode_checkpoint(&remote.objects[&format::checkpoint_name(cr.epoch, cr.seq)]).unwrap();
+    let pr = c.pages.iter_mut().find(|p| p.page == 0).unwrap();
+    let pname = fpac_store::page_name(pr);
+    let (page, mut entries) = format::decode_page(&remote.objects[&pname]).unwrap();
+    entries[0].1.offset = u32::MAX - 100;
+    let body = format::encode_page(page, &entries);
+    pr.sum = format::sha256(&body);
+    remote.objects.insert(pname, body);
+    assert!(c.boot_pages.contains(&0), "the open loads page 0");
+    c.seq += 1;
+    let body = format::encode_checkpoint(&c);
+    let sum = format::sha256(&body);
+    remote.objects.insert(format::checkpoint_name(c.epoch, c.seq), body);
+    platform.head = Some(Head { epoch: 1, checkpoint: Some(fpac_store::CheckpointRef { epoch: 1, seq: c.seq, sum }), clean: true });
+    let mut s = match Store::open(&mut remote, &OpenInfo { epoch: 2, volume_bytes: VOLUME, head: platform.head, seal: None }) {
+        Err(StoreError::Corrupt(why)) => {
+            assert!(why.contains("past any segment's end"), "{why}");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+        Ok(s) => s,
+    };
+    // were it taken, the read that plans from it must not overflow either
+    let r = s.read(&mut remote, &mut MemCache::default(), 0, &mut vec![0u8; EXT]);
+    assert!(matches!(r, Err(StoreError::Corrupt(_))), "{r:?}");
+}
+
 // Goal: a sealed disk opens only with its key: another key, another
 // disk's name, or no key at all is refused at the open, before any read.
 // Method: a sealed life that writes and sleeps; three opens of it.
