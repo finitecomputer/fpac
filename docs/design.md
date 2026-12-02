@@ -88,6 +88,18 @@ rewrote, newest first (ext4's journal and metadata, a database's pages),
 up to 8 MiB, what a wake after a crash reads first. A clean sleep drops
 it.
 
+**A pack places nothing by itself.** It is a copy made at one moment,
+and the checkpoints after it carry it while the disk moves on: a life
+that rewrites a packed extent and crashes leaves a head whose pack still
+holds the old copy. So a wake takes a packed extent only where the map,
+as the checkpoint's own pages say, places that extent with the same sum.
+To keep that check off the wake's path, a checkpoint names the pages of
+its packs' extents among the boot's pages, which the open loads in its
+one round. An entry on a page not loaded is left to its read, which
+loads the page first. (Before v0.1.3 a wake placed such an entry where
+the pack said, and could read a file block as it stood before the crash:
+FIN-933.)
+
 The pass line: from the second wake on, zero misses on the path to the
 agent's first reply, and a first reply no later than on the container's
 own disk.
@@ -234,7 +246,9 @@ needs.
 **Compaction** is a life of its own while the disk is asleep. The
 platform mints it an epoch as it would for any start, so the head's rules
 fence it: a wake during a pass is a later life, and the cleaner's next
-head is refused. It opens the disk as a life does, loads every map page
+head is refused. It has no boot of its own, so its checkpoints name the boot
+pages it opened with: the next wake loads them and checks its pack
+against them as after any sleep. It opens the disk as a life does, loads every map page
 (so each segment's live extents are known exactly), and chooses the
 segments whose live extents are under COMPACT_LIVE_PERCENT_MAX (half) of
 their images, the emptiest first, up to COMPACT_BYTES_MAX a pass. It
@@ -321,7 +335,7 @@ every file, SQLite, git and `e2fsck -f -n` checked.
 | -- | -- | -- | -- |
 | The cache file, clean extents | The segment and offset the map names | Nothing: objects never change | Can't happen; the checksum catches a lying disk |
 | The cache file, dirty extents | They are the truth until shipped | – | – |
-| The boot pack | The segments it was copied from | A later write to the same extent | The map no longer points there, so the entry is ignored and the read is a miss |
+| The boot pack, the crash pack | The segments they were copied from, as the checkpoint's pages place them | A later write to the same extent, landed before a later checkpoint | The loaded map places it elsewhere, so the entry is ignored; an entry whose page is not loaded is never taken, and its read loads the page |
 | The head the route was given | The platform's state | A checkpoint during the life | Used once, at open |
 | The kernel's page cache | ext4 on the device | – | The kernel's own business |
 
