@@ -532,6 +532,14 @@ fn run(seed: u64, lives: u64, ops: u64, faults: Faults, sealed: bool) -> (u64, u
     for epoch in 1..=lives {
         let crash_at = if rng.chance(700) { 1 + rng.below(ops * 4) } else { u64::MAX };
         let mut life = open(&mut remote, &mut platform, epoch, expected.clone(), crash_at);
+        // as a mount does: the packs the checkpoint names, before any read
+        // (FIN-933: a stale pack entry must never reach a reader)
+        install_packs(&mut life);
+        // the boot is short and ends early in the life, so later writes
+        // touch pages the next open does not load (the check below reads
+        // everything: it is no boot's)
+        let boot_ops = rng.below(12);
+        life.store.stop_boot();
         if std::env::var("SIM_TRACE").is_ok() {
             eprintln!("life {epoch} head {:?} crash_at {crash_at} expected15 {:?} replayed {}", life.platform.head.map(|h| (h.epoch, h.checkpoint.map(|c| (c.epoch, c.seq)))), expected.get(&15).map(|b| b[..4].to_vec()), life.store.opened().replayed);
         }
@@ -545,9 +553,13 @@ fn run(seed: u64, lives: u64, ops: u64, faults: Faults, sealed: bool) -> (u64, u
                 assert!(buf == life.model.get(e), "seed {seed}, life {epoch}: opened with wrong bytes at {e}");
             }
         }
+        life.store.record_boot();
         let outcome: Result<(), Crash> = (|| {
             life.post_head()?;
-            for _ in 0..ops {
+            for op in 0..ops {
+                if op == boot_ops {
+                    life.store.stop_boot();
+                }
                 let e = hot[rng.below(hot.len() as u64) as usize];
                 match rng.below(100) {
                     0..=29 => life.write(e, &mut rng)?,
@@ -986,6 +998,70 @@ fn a_cleaner_stopped_anywhere_leaves_a_disk_that_opens() {
     }
 }
 
+// Goal: a segment that maps an extent past the volume this life was given
+// is refused at the open, typed, never an assertion that stops the
+// process: a disk given a smaller volume than it was written with, or a
+// guest that wrote such a segment under its own life (it may put anything
+// there), is corrupt to the open that replays it. Method: a first life
+// on twice the volume writes past the smaller one and crashes (no
+// checkpoint, so the open's volume check does not see it); the next open
+// on the smaller volume. Then the same after a checkpoint: a life on the
+// smaller volume sleeps, the next on twice it writes past it and
+// crashes, and an open on the smaller one replays it.
+#[test]
+fn a_segment_past_the_volume_is_refused_at_the_open() {
+    for checkpointed in [false, true] {
+        let mut remote = SimRemote::new(31, CALM);
+        let mut platform = Platform { head: None, running: 0 };
+        let past = VOLUME / EXTENT_BYTES as u64 + 5;
+        let mut epoch = 1;
+        if checkpointed {
+            let mut life = open(&mut remote, &mut platform, epoch, BTreeMap::new(), u64::MAX);
+            life.post_head().unwrap();
+            life.store.write(life.remote, &mut life.cache, 3, 0, &content(1)).unwrap();
+            life.sleep(&mut Rng(3)).unwrap();
+            epoch += 1;
+        }
+        let mut life = open_sized(&mut remote, &mut platform, epoch, BTreeMap::new(), u64::MAX, 2 * VOLUME);
+        life.post_head().unwrap();
+        for e in [4, past] {
+            life.store.write(life.remote, &mut life.cache, e, 0, &content(e)).unwrap();
+        }
+        life.flush().unwrap();
+        life.land_all(&mut Rng(3)).unwrap();
+        // a crash; the next open is given the smaller volume
+        drop(life);
+        platform.running = epoch + 1;
+        let r = Store::open(&mut remote, &OpenInfo { epoch: epoch + 1, volume_bytes: VOLUME, head: platform.head, seal: None });
+        assert!(matches!(r, Err(StoreError::Corrupt(ref why)) if why.contains("past the volume")), "checkpointed {checkpointed}: {:?}", r.err());
+    }
+}
+
+// Goal: a cut that never finished is left out at the open, whatever it
+// maps, as before: only a whole cut past the volume is refused. Method: a
+// life on twice the volume writes 200 extents past the smaller one in one
+// cut (two segments), only the first lands, and it crashes; an open on the
+// smaller volume replays nothing and opens.
+#[test]
+fn an_unfinished_cut_past_the_volume_is_left_out() {
+    let mut remote = SimRemote::new(32, CALM);
+    let mut platform = Platform { head: None, running: 0 };
+    let past = VOLUME / EXTENT_BYTES as u64 + 5;
+    let mut life = open_sized(&mut remote, &mut platform, 1, BTreeMap::new(), u64::MAX, 2 * VOLUME);
+    life.post_head().unwrap();
+    for e in past..past + 200 {
+        life.store.write(life.remote, &mut life.cache, e, 0, &content(e)).unwrap();
+    }
+    life.flush().unwrap();
+    assert!(life.build_one().unwrap(), "the cut's first segment");
+    life.land_one(&mut Rng(3)).unwrap();
+    assert!(life.remote.objects.contains_key("e1/s1") && !life.remote.objects.contains_key("e1/s2"), "only the first segment landed");
+    drop(life);
+    platform.running = 2;
+    let s = Store::open(&mut remote, &OpenInfo { epoch: 2, volume_bytes: VOLUME, head: platform.head, seal: None }).expect("an unfinished cut is left out");
+    assert_eq!(s.opened().replayed, 0);
+}
+
 // Goal (FIN-942): a checkpoint whose end names a segment number no life
 // reaches (its sums whole: a guest may write and name such a checkpoint)
 // is refused at the open, typed, not overflowed. Method: a life writes and
@@ -1320,6 +1396,271 @@ fn a_stale_pack_entry_is_ignored() {
     assert_eq!(buf, new);
 }
 
+/// What a wake's mount does with the packs its checkpoint names
+/// (crates/fpac/src/daemon.rs): each pack's head (its header and first
+/// extents) installed at once, the boot pack's before the crash pack's,
+/// then the rest of each in ranges. Answers the extents installed.
+fn install_packs(life: &mut Life<'_>) -> u32 {
+    let sealed = life.store.sealed();
+    let mut installed = 0;
+    let packs: Vec<_> = [life.store.pack_to_fetch(), life.store.crash_pack_to_fetch()].into_iter().flatten().collect();
+    for (name, pr) in packs {
+        let mut head = vec![0u8; fpac_store::pack_head_fetch_bytes(sealed)];
+        let Ok(Some(n)) = life.remote.get_range(&name, 0, &mut head) else { continue };
+        let Ok(v) = life.store.pack_header(&name, &pr, &head[..n]) else { continue };
+        let (at, stride) = (v.images_at as usize, v.stride as usize);
+        let held = (n.saturating_sub(at) / stride).min(v.header.entries.len());
+        installed += life.store.pack_install(&mut life.cache, &v, v.images_at, &head[at..at + held * stride]).expect("the pack's head");
+        for (off, len) in Store::pack_ranges(&v, held as u64, 4 * EXTENT_BYTES as u64) {
+            let mut b = vec![0u8; len as usize];
+            // a range the remote does not answer is left out, as the
+            // daemon leaves it
+            let Ok(Some(got)) = life.remote.get_range(&name, off, &mut b) else { continue };
+            installed += life.store.pack_install(&mut life.cache, &v, off, &b[..got - got % stride]).expect("a pack range");
+        }
+    }
+    installed
+}
+
+/// The extents FIN-933's disk holds: 0 on page 0 (the boot's), and on
+/// page 1 one rewritten once, one rewritten twice (so it is in the crash
+/// pack too) and one kept.
+const P0: u64 = 0;
+const ONCE: u64 = 5000;
+const TWICE: u64 = 5001;
+const KEPT: u64 = 5002;
+const PAGE2: std::ops::Range<u64> = 8192..8202;
+
+/// FIN-933's disk: a life writes all four extents (one segment), then ten
+/// on page 2 (another), and sleeps, so its pack holds them all. The next
+/// life installs that pack, its boot touches page 0 only, it rewrites ONCE
+/// once, nine of page 2's ten (so a cleaner would compact that segment)
+/// and TWICE twice, takes a periodic checkpoint, and crashes there: that
+/// checkpoint is the head, and it still names the first life's pack.
+/// Answers the model after the crash.
+fn rewritten_after_a_checkpoint(remote: &mut SimRemote, platform: &mut Platform) -> BTreeMap<u64, Vec<u8>> {
+    rewritten_after_a_checkpoint_with(remote, platform, true)
+}
+
+/// The same, the second life's packs installed (as a mount does) or not
+/// (a mount whose fetch of its packs' heads failed).
+fn rewritten_after_a_checkpoint_with(remote: &mut SimRemote, platform: &mut Platform, second_installs: bool) -> BTreeMap<u64, Vec<u8>> {
+    let mut life = open(remote, platform, 1, BTreeMap::new(), u64::MAX);
+    life.post_head().unwrap();
+    for (e, seed) in [(P0, 1u64), (ONCE, 2), (TWICE, 3), (KEPT, 4)] {
+        let b = content(900 + seed);
+        life.store.write(life.remote, &mut life.cache, e, 0, &b).unwrap();
+        life.model.live.insert(e, b);
+    }
+    life.flush().unwrap();
+    life.land_all(&mut Rng(3)).unwrap();
+    for e in PAGE2 {
+        let b = content(900 + e);
+        life.store.write(life.remote, &mut life.cache, e, 0, &b).unwrap();
+        life.model.live.insert(e, b);
+    }
+    life.sleep(&mut Rng(3)).unwrap();
+    let exp = life.model.after_crash(life.remote);
+    let mut life = open(remote, platform, 2, exp, u64::MAX);
+    if second_installs {
+        assert!(install_packs(&mut life) >= 14, "the pack holds the first life's files");
+    }
+    life.post_head().unwrap();
+    life.read_check(P0).unwrap();
+    life.store.stop_boot();
+    let rewrites = [(ONCE, 10u64)].into_iter().chain(PAGE2.take(9).map(|e| (e, e))).chain([(TWICE, 11), (TWICE, 12)]);
+    for (e, seed) in rewrites {
+        let b = content(1900 + seed);
+        life.store.write(life.remote, &mut life.cache, e, 0, &b).unwrap();
+        life.model.live.insert(e, b);
+        if e == ONCE || e == TWICE {
+            life.flush().unwrap();
+            life.land_all(&mut Rng(3)).unwrap();
+        }
+    }
+    life.checkpoint().unwrap();
+    // a crash: the head is that periodic checkpoint
+    let cr = life.platform.head.unwrap().checkpoint.unwrap();
+    let c = format::decode_checkpoint(&life.remote.objects[&format::checkpoint_name(cr.epoch, cr.seq)]).unwrap();
+    assert_eq!(c.pack.map(|p| p.epoch), Some(1), "the periodic checkpoint carries the first life's pack");
+    assert!(c.crash_pack.is_some(), "and a crash pack");
+    life.model.after_crash(life.remote)
+}
+
+/// The placement a checkpoint's map page gives `extent`.
+fn placed(remote: &SimRemote, c: &format::Checkpoint, extent: u64) -> Option<format::Loc> {
+    let page = u32::try_from(extent / u64::from(fpac_format::limits::PAGE_EXTENTS)).unwrap();
+    let pr = c.pages.iter().find(|p| p.page == page)?;
+    let (_, entries) = format::decode_page(&remote.objects[&fpac_store::page_name(pr)]).unwrap();
+    let at = u32::try_from(extent % u64::from(fpac_format::limits::PAGE_EXTENTS)).unwrap();
+    entries.into_iter().find(|(i, _)| *i == at).map(|(_, l)| l)
+}
+
+// Goal (FIN-933): a wake never takes a pack's copy of an extent the disk
+// has rewritten since that pack was made. A checkpoint carries its life's
+// opened pack while the disk moves on, and an extent of it whose map page
+// the wake had not loaded used to be placed by the pack itself. Method:
+// FIN-933's disk (a crash after a periodic checkpoint); the wake installs
+// its packs as a mount does, then reads all four extents.
+#[test]
+fn a_crash_wake_never_takes_an_older_packed_copy() {
+    let mut remote = SimRemote::new(21, CALM);
+    let mut platform = Platform { head: None, running: 0 };
+    let exp = rewritten_after_a_checkpoint(&mut remote, &mut platform);
+    let mut life = open(&mut remote, &mut platform, 3, exp, u64::MAX);
+    install_packs(&mut life);
+    for e in [P0, ONCE, TWICE, KEPT].into_iter().chain(PAGE2) {
+        life.read_check(e).unwrap();
+    }
+}
+
+// Goal: a crash wake still takes from its packs every extent they hold
+// that the disk has not rewritten since: the periodic checkpoint that is
+// its head names the pages of the pack it carries (the life opened with
+// it), not only those of its own crash pack, so the open loads them in its
+// round and the pack's entries are checked, not left to misses. Method:
+// FIN-933's disk; the wake installs its packs; the extents no life
+// rewrote, and the one the crash pack holds, are in the cache and read
+// with no ranged get.
+// The same when the crashed life never read its pack's header (its
+// mount's fetch of it failed): its checkpoint names the pages its own
+// opened checkpoint named for that pack.
+#[test]
+fn a_crash_wake_still_takes_its_packs_unchanged_extents() {
+    for second_installs in [true, false] {
+        let mut remote = SimRemote::new(26, CALM);
+        let mut platform = Platform { head: None, running: 0 };
+        let exp = rewritten_after_a_checkpoint_with(&mut remote, &mut platform, second_installs);
+        let mut life = open(&mut remote, &mut platform, 3, exp, u64::MAX);
+        install_packs(&mut life);
+        let from_packs = [P0, KEPT, PAGE2.end - 1, TWICE];
+        for e in from_packs {
+            assert!(life.store.is_cached(e), "extent {e} comes from a pack (the crashed life read its pack: {second_installs})");
+        }
+        let gets = life.remote.gets;
+        for e in from_packs {
+            life.read_check(e).unwrap();
+        }
+        assert_eq!(life.remote.gets, gets, "no miss for what the packs hold");
+    }
+}
+
+// Goal (FIN-933): an older packed copy never reaches a map page. A wake
+// that took one kept it as the extent's placement, and the next
+// checkpoint of that page wrote it down: the disk then held the old bytes
+// for good. Method: FIN-933's disk; the wake installs its packs, writes
+// another extent of page 1 and checkpoints (which loads and rewrites the
+// page), and sleeps; its page must place ONCE and TWICE where the second
+// life put them; a last life reads all four.
+#[test]
+fn a_crash_wake_writes_no_older_placement_into_a_page() {
+    let mut remote = SimRemote::new(22, CALM);
+    let mut platform = Platform { head: None, running: 0 };
+    let exp = rewritten_after_a_checkpoint(&mut remote, &mut platform);
+    let mut life = open(&mut remote, &mut platform, 3, exp, u64::MAX);
+    install_packs(&mut life);
+    life.post_head().unwrap();
+    let b = content(990);
+    life.store.write(life.remote, &mut life.cache, 5003, 0, &b).unwrap();
+    life.model.live.insert(5003, b);
+    life.flush().unwrap();
+    life.land_all(&mut Rng(3)).unwrap();
+    life.checkpoint().unwrap();
+    let cr = life.platform.head.unwrap().checkpoint.unwrap();
+    let c = format::decode_checkpoint(&life.remote.objects[&format::checkpoint_name(cr.epoch, cr.seq)]).unwrap();
+    assert_eq!(cr.epoch, 3, "the wake's own checkpoint");
+    for e in [ONCE, TWICE] {
+        assert_eq!(placed(life.remote, &c, e).map(|l| l.seg.epoch), Some(2), "extent {e}: the page names the second life's copy");
+    }
+    life.sleep(&mut Rng(3)).unwrap();
+    let exp = life.model.after_crash(life.remote);
+    let mut life = open(&mut remote, &mut platform, 4, exp, u64::MAX);
+    install_packs(&mut life);
+    for e in [P0, ONCE, TWICE, KEPT, 5003] {
+        life.read_check(e).unwrap();
+    }
+}
+
+// Goal (FIN-933): a head already in the store, written before the fix,
+// is read right: its checkpoint names only the boot's pages, not its
+// packs', and its pack's stale entries are refused, not installed.
+// Method: FIN-933's disk, its head's checkpoint written again as the old
+// writer did (the boot's page 0 alone); the wake installs its packs (page
+// 1's entries are not taken), then reads all four.
+#[test]
+fn an_old_head_never_hands_out_its_packs_stale_copies() {
+    let mut remote = SimRemote::new(23, CALM);
+    let mut platform = Platform { head: None, running: 0 };
+    let exp = rewritten_after_a_checkpoint(&mut remote, &mut platform);
+    let head = platform.head.unwrap();
+    let cr = head.checkpoint.unwrap();
+    let mut c = format::decode_checkpoint(&remote.objects[&format::checkpoint_name(cr.epoch, cr.seq)]).unwrap();
+    c.boot_pages = vec![0];
+    c.seq += 1;
+    let body = format::encode_checkpoint(&c);
+    let sum = format::sha256(&body);
+    remote.objects.insert(format::checkpoint_name(c.epoch, c.seq), body);
+    platform.head = Some(Head { epoch: head.epoch, checkpoint: Some(fpac_store::CheckpointRef { epoch: c.epoch, seq: c.seq, sum }), clean: false });
+    let mut life = open(&mut remote, &mut platform, 3, exp, u64::MAX);
+    assert_eq!(life.store.pages_unloaded(), 2, "pages 1 and 2 are not loaded at the open");
+    install_packs(&mut life);
+    for e in [ONCE, TWICE, KEPT].into_iter().chain(PAGE2) {
+        assert!(!life.store.is_cached(e), "extent {e}: its page is not loaded, so no pack places it");
+    }
+    for e in [P0, ONCE, TWICE, KEPT].into_iter().chain(PAGE2) {
+        life.read_check(e).unwrap();
+    }
+}
+
+// Goal (FIN-933): a cleaner that compacts a disk whose head a crash left
+// leaves a disk whose next wake reads every extent as last written: the
+// cleaner's checkpoint carries the pack it opened with and no boot of its
+// own. Method: FIN-933's disk, compacted by a life of the platform's (it
+// moves page 2's one live extent; the first life's other segment stays
+// listed); the wake installs its packs, then reads every extent.
+#[test]
+fn a_cleaner_after_a_crash_leaves_no_older_packed_copy() {
+    let mut remote = SimRemote::new(24, CALM);
+    let mut platform = Platform { head: None, running: 0 };
+    let exp = rewritten_after_a_checkpoint(&mut remote, &mut platform);
+    let sizes = segment_sizes(&remote);
+    platform.running = 3;
+    let info = OpenInfo { epoch: 3, volume_bytes: VOLUME, head: platform.head, seal: None };
+    let c = fpac_store::clean::compact(&mut remote, &info, &sizes, fpac_store::clean::COMPACT_BYTES_MAX, |h| platform.post(h)).unwrap();
+    assert_eq!((c.segments_compacted, c.extents_moved), (1, 1), "page 2's segment, its one live extent: {c:?}");
+    assert_eq!(platform.head.unwrap().checkpoint.unwrap().epoch, 3, "the cleaner's own checkpoint is the head");
+    let mut life = open(&mut remote, &mut platform, 4, exp, u64::MAX);
+    install_packs(&mut life);
+    for e in [P0, ONCE, TWICE, KEPT].into_iter().chain(PAGE2) {
+        life.read_check(e).unwrap();
+    }
+}
+
+// Goal: the wake after a compaction still wakes from its pack. The
+// cleaner has no boot of its own, so its checkpoint names the boot pages
+// it opened with; the next open loads them, and every packed extent the
+// map still holds (moved or not) comes from the pack. Method: a disk with
+// garbage (its pack holds all 400 extents, all on page 0), compacted; the
+// next wake installs its pack and reads all 400 with no ranged get.
+#[test]
+fn a_wake_after_a_compaction_still_takes_its_pack() {
+    let mut remote = SimRemote::new(25, CALM);
+    let mut platform = Platform { head: None, running: 0 };
+    let exp = disk_with_garbage(&mut remote, &mut platform);
+    let sizes = segment_sizes(&remote);
+    platform.running = 2;
+    let info = OpenInfo { epoch: 2, volume_bytes: VOLUME, head: platform.head, seal: None };
+    let c = fpac_store::clean::compact(&mut remote, &info, &sizes, fpac_store::clean::COMPACT_BYTES_MAX, |h| platform.post(h)).unwrap();
+    assert!(c.segments_compacted >= 2, "{c:?}");
+    let mut life = open(&mut remote, &mut platform, 3, exp, u64::MAX);
+    assert_eq!(install_packs(&mut life), 400, "every packed extent, moved or not");
+    let gets = life.remote.gets;
+    for e in 0..400 {
+        life.read_check(e).unwrap();
+    }
+    assert_eq!(life.remote.gets, gets, "the wake read its pack, not the store");
+}
+
 // Goal: a pack at its fullest is one object the route takes, its header
 // and all (a 1 GB fill on krun was refused 413 at 96 MiB and 24,632
 // bytes). Method: write more extents than a pack holds, sleep, and wake
@@ -1387,7 +1728,8 @@ impl RemoteGate for Recording<'_> {
 
 // Goal: an open's work does not grow with the data. A checkpoint that
 // lists more than half LIVE_SEGMENTS_MAX segments (a disk past about
-// 64 GiB of 8 MiB segments) opens with no page fetched but the boot's;
+// 64 GiB of 8 MiB segments) opens with no page fetched but the boot's and
+// its pack's;
 // the life's first checkpoint loads every page instead, off the wake's
 // path, and then lists exactly the segments the map names; a sleep loads
 // none (it has 4 s). Method: a disk with pages 0, 1 and 3, its last
@@ -1405,6 +1747,14 @@ fn an_open_past_half_the_live_list_fetches_no_page() {
         let b = content(400 + e);
         life.store.write(life.remote, &mut life.cache, e, 0, &b).unwrap();
         life.model.live.insert(e, b);
+    }
+    // they land, and those off page 0 leave the cache (as a bounded cache
+    // drops them): the pack holds page 0's extents alone, and a pack's
+    // pages are the next open's too
+    life.flush().unwrap();
+    life.land_all(&mut Rng(3)).unwrap();
+    for e in [4096u64, 12_288] {
+        assert!(life.store.evict(&mut life.cache, e).unwrap());
     }
     life.store.record_boot();
     life.store.read(life.remote, &mut life.cache, 0, &mut vec![0u8; EXT]).unwrap();
@@ -1425,7 +1775,7 @@ fn an_open_past_half_the_live_list_fetches_no_page() {
     let s = Store::open(&mut gate, &OpenInfo { epoch: 2, volume_bytes: VOLUME, head: platform.head, seal: None }).unwrap();
     assert_eq!(s.opened().pages, 3);
     let pages: Vec<&Ask> = gate.reads.iter().filter(|a| matches!(a, Ask::Whole(n) if n.contains("/m"))).collect();
-    assert!(pages.len() == 1 && matches!(pages[0], Ask::Whole(n) if n.ends_with("-0")), "the boot's page only: {pages:?}");
+    assert!(pages.len() == 1 && matches!(pages[0], Ask::Whole(n) if n.ends_with("-0")), "the boot's and its pack's page only: {pages:?}");
     assert_eq!(s.pages_unloaded(), 2);
     drop(gate);
     // a write and a sleep: the sleep loads no page (its list fits the
@@ -1462,12 +1812,13 @@ fn an_open_past_half_the_live_list_fetches_no_page() {
 }
 
 // Goal: an open reads no map page, however many the disk has, but those
-// the last boot touched (in its one round) and those its replay changed (a
-// wake after a crash); any other page comes when an extent of it is first
-// read. Two rounds after a sleep: the checkpoint, then the pack's head and
-// the boot's pages at once. Method: a disk with pages 0, 1 and 3 whose
-// boot touched 0 only, and a crashed life's segments on page 0; open it
-// through a gate that records, then read an extent of page 3.
+// the last boot touched and its pack's extents are on (in its one round)
+// and those its replay changed (a wake after a crash); any other page
+// comes when an extent of it is first read. Two rounds after a sleep: the
+// checkpoint, then the pack's head and the boot's pages at once. Method: a
+// disk with pages 0, 1 and 3 whose boot and pack touched 0 only, and a
+// crashed life's segments on page 0; open it through a gate that records,
+// then read an extent of page 3.
 #[test]
 fn an_open_reads_no_page_but_those_its_replay_changed() {
     let mut remote = SimRemote::new(12, CALM);
@@ -1482,6 +1833,14 @@ fn an_open_reads_no_page_but_those_its_replay_changed() {
         life.store.write(life.remote, &mut life.cache, e, 0, &b).unwrap();
         life.model.live.insert(e, b);
     }
+    // they land, and those off page 0 leave the cache (as a bounded cache
+    // drops them): the pack holds page 0's extents alone, and a pack's
+    // pages are the next open's too
+    life.flush().unwrap();
+    life.land_all(&mut Rng(3)).unwrap();
+    for e in [4096u64, 8191, 12_288] {
+        assert!(life.store.evict(&mut life.cache, e).unwrap());
+    }
     life.store.record_boot();
     life.store.read(life.remote, &mut life.cache, 0, &mut vec![0u8; EXT]).unwrap();
     life.sleep(&mut Rng(3)).unwrap();
@@ -1494,7 +1853,7 @@ fn an_open_reads_no_page_but_those_its_replay_changed() {
     assert_eq!(gate.rounds.len(), 1, "one round after the checkpoint");
     assert!(matches!(&gate.reads[..gate.rounds[0].0], [Ask::Whole(n)] if n.starts_with("e1/c")), "{:?}", gate.reads);
     let pages_asked: Vec<&Ask> = gate.rounds[0].1.iter().filter(|a| matches!(a, Ask::Whole(n) if n.contains("/m"))).collect();
-    assert!(pages_asked.len() == 1 && matches!(pages_asked[0], Ask::Whole(n) if n.ends_with("-0")), "the boot's page only: {:?}", gate.rounds);
+    assert!(pages_asked.len() == 1 && matches!(pages_asked[0], Ask::Whole(n) if n.ends_with("-0")), "the boot's and its pack's page only: {:?}", gate.rounds);
     assert_eq!(s.pages_unloaded(), 2, "the boot's page is loaded, the others not");
     assert!(gate.rounds[0].1.iter().any(|a| matches!(a, Ask::Range { name, len, .. } if name.starts_with("e1/p") && *len == fpac_store::PACK_HEAD_FETCH_BYTES)), "the pack's head");
     assert!(!gate.reads.iter().chain(gate.rounds[0].1.iter()).any(|a| matches!(a, Ask::Range { name, .. } if name.contains("/s"))), "a clean sleep: no segment asked for: {:?}", gate.rounds);
@@ -1649,7 +2008,7 @@ fn a_new_disks_first_pack_holds_its_boots_files() {
     }
     life.sleep(&mut Rng(4)).unwrap();
     let exp = life.model.after_crash(life.remote);
-    let life = open(&mut remote, &mut platform, 2, exp, u64::MAX);
+    let mut life = open(&mut remote, &mut platform, 2, exp, u64::MAX);
     let (name, pr) = life.store.pack_to_fetch().expect("a pack");
     let mut head = vec![0u8; fpac_store::PACK_HEAD_FETCH_BYTES];
     let n = life.remote.get_range(&name, 0, &mut head).unwrap().unwrap();
