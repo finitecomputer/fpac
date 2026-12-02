@@ -124,6 +124,16 @@ pub fn main() {
             // a lower cache bound than the disk's room, in bytes: a
             // measurement aid (docs/costs.md)
             let cache_max: Option<u64> = arg(&args, "--cache-max").and_then(|b| b.parse().ok());
+            // a lower unshipped budget, in bytes (docs/design.md, The
+            // cache): a streaming writer's, whose cache's disk has less
+            // room. Read before the key, whose file goes once read (Codex)
+            let unshipped_max = match unshipped_flag(&args) {
+                Ok(u) => u,
+                Err(e) => {
+                    eprintln!("{}", json!({ "fpac": "error", "why": e }));
+                    std::process::exit(2);
+                }
+            };
             // a sealed disk (docs/encryption.md): its data key, 64 hex
             // digits in a file the caller made (never on a command line)
             let key = match arg(&args, "--key-file").map(|p| read_key(Path::new(&p))).transpose() {
@@ -136,15 +146,6 @@ pub fn main() {
             // a read of the disk as its head left it, nothing written: a
             // platform's check of what a disk holds (docs/design.md)
             let read_only = args.iter().any(|a| a == "--read-only");
-            // a lower unshipped budget, in bytes (docs/design.md, The
-            // cache): a streaming writer's, whose cache's disk has less room
-            let unshipped_max = match arg(&args, "--unshipped-max").map(|b| unshipped_budget(&b)).transpose() {
-                Ok(u) => u,
-                Err(e) => {
-                    eprintln!("{}", json!({ "fpac": "error", "why": e }));
-                    std::process::exit(2);
-                }
-            };
             match mount(Path::new(&dir), (&host, port), &state, &cache, (cache_max, unshipped_max), key, read_only) {
                 Ok(()) => {}
                 Err(e) => {
@@ -209,6 +210,14 @@ fn lock_memory() -> bool {
     // MCL_ONFAULT: pages are locked as they are first touched, not all
     // at once (a thread's whole stack, faulted in, cost tens of ms).
     unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &lim) == 0 && libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE | libc::MCL_ONFAULT) == 0 }
+}
+
+/// A mount's `--unshipped-max`, if given: one named with no value is
+/// refused, never taken as absent (Codex).
+fn unshipped_flag(args: &[String]) -> Result<Option<u64>, String> {
+    let Some(at) = args.iter().position(|a| a == "--unshipped-max") else { return Ok(None) };
+    let said = args.get(at + 1).ok_or("--unshipped-max: a number of bytes")?;
+    unshipped_budget(said).map(Some)
 }
 
 /// A mount's `--unshipped-max`: bytes within the format's
@@ -845,6 +854,12 @@ mod tests {
         for bad in [(UNSHIPPED_BYTES_MIN - 1).to_string(), (UNSHIPPED_BYTES_MAX + 1).to_string(), "512M".into(), String::new()] {
             assert!(unshipped_budget(&bad).is_err(), "{bad:?}");
         }
+        // as a mount reads its arguments: absent is the format's, named
+        // with no value is refused (Codex)
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(unshipped_flag(&args(&["fpac", "mount", "--dir", "/data"])), Ok(None));
+        assert_eq!(unshipped_flag(&args(&["fpac", "mount", "--unshipped-max", "268435456"])), Ok(Some(256 << 20)));
+        assert!(unshipped_flag(&args(&["fpac", "mount", "--dir", "/data", "--unshipped-max"])).is_err(), "no value: refused");
     }
 
     /// Goal (Codex on v0.1.2): a mount that names a state directory or a
