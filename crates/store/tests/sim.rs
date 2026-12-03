@@ -2088,6 +2088,42 @@ fn only_clean_extents_leave_the_cache() {
     life.read_check(8).unwrap();
 }
 
+// Goal: a life's unshipped budget, lowered by its mount
+// (`set_unshipped_max`, the daemon's `--unshipped-max`), holds writes once
+// that much is cut and unlanded: the next write waits (`Full`) with
+// nothing dirty, where the format's budget lets the same write in; once
+// what was cut lands, it goes in. Method: two cuts of a full dirty set
+// each, unlanded, then one write more, with each budget.
+#[test]
+fn a_lowered_unshipped_budget_holds_writes_until_they_land() {
+    use fpac_format::limits::{DIRTY_BYTES_MAX, DIRTY_EXTENTS_MAX};
+    for (budget, held) in [(Some(2 * DIRTY_BYTES_MAX), true), (None, false)] {
+        let mut remote = SimRemote::new(15, CALM);
+        let mut platform = Platform { head: None, running: 0 };
+        let mut life = open(&mut remote, &mut platform, 1, BTreeMap::new(), u64::MAX);
+        life.post_head().unwrap();
+        if let Some(bytes) = budget {
+            life.store.set_unshipped_max(bytes);
+            assert_eq!(life.store.unshipped_max_bytes(), bytes);
+        }
+        let n = u64::from(DIRTY_EXTENTS_MAX);
+        let bytes = content(600);
+        for e in 0..2 * n {
+            life.store.write(life.remote, &mut life.cache, e, 0, &bytes).unwrap();
+            if (e + 1) % n == 0 {
+                life.store.cut().unwrap();
+            }
+        }
+        assert_eq!(life.store.unshipped_extents(), 2 * n, "two cuts unlanded, nothing dirty");
+        let r = life.store.write(life.remote, &mut life.cache, 2 * n, 0, &bytes);
+        assert_eq!(matches!(r, Err(StoreError::Full(_))), held, "budget {budget:?}: {r:?}");
+        if held {
+            life.land_all(&mut Rng(7)).unwrap();
+            life.store.write(life.remote, &mut life.cache, 2 * n, 0, &bytes).expect("in, once what was cut landed");
+        }
+    }
+}
+
 // Goal: a put that meets another writer's bytes fences the life: it
 // ships nothing more. Method: plant other bytes at the name of the
 // life's next segment, then flush.

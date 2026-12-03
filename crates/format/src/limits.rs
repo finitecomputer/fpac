@@ -32,7 +32,13 @@ pub const DIRTY_EXTENTS_MAX: u32 = (DIRTY_BYTES_MAX / EXTENT_BYTES as u64) as u3
 /// shipping behind it. It is section 10's sequential-write line (4 GiB and
 /// an fsync), and it bounds both a crash's loss during a burst and a
 /// sleep's flush: about 85 s at the 50 MB/s a Cloudflare container ships.
+/// A mount may lower it (`fpac mount --unshipped-max`), down to
+/// `UNSHIPPED_BYTES_MIN`: a writer that streams (a platform's copy onto a
+/// new disk) needs no burst room, and the cache's disk then needs that
+/// much less free (the daemon's `cache_bound`).
 pub const UNSHIPPED_BYTES_MAX: u64 = 4 << 30;
+/// The least an unshipped budget may be: one cut, so a cut always fits.
+pub const UNSHIPPED_BYTES_MIN: u64 = DIRTY_BYTES_MAX;
 pub const UNSHIPPED_EXTENTS_MAX: u64 = UNSHIPPED_BYTES_MAX / EXTENT_BYTES as u64;
 /// Segments one cut may need.
 pub const CUT_SEGMENTS_MAX: u32 = DIRTY_EXTENTS_MAX.div_ceil(SEGMENT_EXTENTS_TARGET);
@@ -101,6 +107,7 @@ const _: () = assert!(SEGMENT_BYTES_TARGET <= SEGMENT_BYTES_MAX);
 const _: () = assert!(SEGMENT_EXTENTS_TARGET <= SEGMENT_EXTENTS_MAX);
 const _: () = assert!(CUT_SEGMENTS_MAX * SEGMENT_EXTENTS_TARGET >= DIRTY_EXTENTS_MAX);
 const _: () = assert!(UNSHIPPED_EXTENTS_MAX >= DIRTY_EXTENTS_MAX as u64);
+const _: () = assert!(UNSHIPPED_BYTES_MIN >= DIRTY_BYTES_MAX && UNSHIPPED_BYTES_MIN <= UNSHIPPED_BYTES_MAX && UNSHIPPED_BYTES_MIN.is_multiple_of(EXTENT_BYTES as u64));
 const _: () = assert!((SEGMENT_HEADER_BYTES_MAX as u64) + SEGMENT_EXTENTS_MAX as u64 * EXTENT_BYTES as u64 <= SEGMENT_BYTES_MAX);
 const _: () = assert!(SEGMENT_BYTES_MAX < 100 << 20, "the intercept's body limit");
 const _: () = assert!(PACK_OBJECT_BYTES_MAX < 100 << 20, "the intercept's body limit");

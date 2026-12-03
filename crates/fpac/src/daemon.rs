@@ -124,6 +124,16 @@ pub fn main() {
             // a lower cache bound than the disk's room, in bytes: a
             // measurement aid (docs/costs.md)
             let cache_max: Option<u64> = arg(&args, "--cache-max").and_then(|b| b.parse().ok());
+            // a lower unshipped budget, in bytes (docs/design.md, The
+            // cache): a streaming writer's, whose cache's disk has less
+            // room. Read before the key, whose file goes once read (Codex)
+            let unshipped_max = match unshipped_flag(&args) {
+                Ok(u) => u,
+                Err(e) => {
+                    eprintln!("{}", json!({ "fpac": "error", "why": e }));
+                    std::process::exit(2);
+                }
+            };
             // a sealed disk (docs/encryption.md): its data key, 64 hex
             // digits in a file the caller made (never on a command line)
             let key = match arg(&args, "--key-file").map(|p| read_key(Path::new(&p))).transpose() {
@@ -136,7 +146,7 @@ pub fn main() {
             // a read of the disk as its head left it, nothing written: a
             // platform's check of what a disk holds (docs/design.md)
             let read_only = args.iter().any(|a| a == "--read-only");
-            match mount(Path::new(&dir), (&host, port), &state, &cache, cache_max, key, read_only) {
+            match mount(Path::new(&dir), (&host, port), &state, &cache, (cache_max, unshipped_max), key, read_only) {
                 Ok(()) => {}
                 Err(e) => {
                     eprintln!("{}", json!({ "fpac": "error", "why": e }));
@@ -172,7 +182,7 @@ pub fn main() {
             }
         },
         _ => {
-            eprintln!("usage: fpac mount --dir <path> [--host h] [--port p] [--state dir] [--cache file] [--cache-max bytes] [--key-file path] | fpac clean --sizes file [--host h] [--port p] [--budget-bytes n] [--key-file path] | fpac status [--state dir]");
+            eprintln!("usage: fpac mount --dir <path> [--host h] [--port p] [--state dir] [--cache file] [--cache-max bytes] [--unshipped-max bytes] [--key-file path] [--read-only] | fpac clean --sizes file [--host h] [--port p] [--budget-bytes n] [--key-file path] | fpac status [--state dir]");
             std::process::exit(2);
         }
     }
@@ -200,6 +210,26 @@ fn lock_memory() -> bool {
     // MCL_ONFAULT: pages are locked as they are first touched, not all
     // at once (a thread's whole stack, faulted in, cost tens of ms).
     unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &lim) == 0 && libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE | libc::MCL_ONFAULT) == 0 }
+}
+
+/// A mount's `--unshipped-max`, if given: one named with no value is
+/// refused, never taken as absent (Codex).
+fn unshipped_flag(args: &[String]) -> Result<Option<u64>, String> {
+    let Some(at) = args.iter().position(|a| a == "--unshipped-max") else { return Ok(None) };
+    let said = args.get(at + 1).ok_or("--unshipped-max: a number of bytes")?;
+    unshipped_budget(said).map(Some)
+}
+
+/// A mount's `--unshipped-max`: bytes within the format's
+/// `UNSHIPPED_BYTES_MIN..=UNSHIPPED_BYTES_MAX` (one cut at least, never
+/// past the format's), refused otherwise.
+fn unshipped_budget(said: &str) -> Result<u64, String> {
+    use fpac_format::limits::{UNSHIPPED_BYTES_MAX, UNSHIPPED_BYTES_MIN};
+    let bytes: u64 = said.parse().map_err(|_| format!("--unshipped-max {said:?}: a number of bytes"))?;
+    if !(UNSHIPPED_BYTES_MIN..=UNSHIPPED_BYTES_MAX).contains(&bytes) {
+        return Err(format!("--unshipped-max {bytes}: from {UNSHIPPED_BYTES_MIN} (one cut) to {UNSHIPPED_BYTES_MAX}"));
+    }
+    Ok(bytes)
 }
 
 /// What a mount holds for its life: its state directory (a lock file in
@@ -573,17 +603,22 @@ fn status_writer(state: PathBuf, t0: Instant) -> impl Fn(&Disk, &Progress) {
 }
 
 /// The cache's bound (docs/design.md, The cache): what the cache file's
-/// disk has free at the mount, less the shadow file's worst case (the
-/// unshipped budget, UNSHIPPED_BYTES_MAX) and CACHE_DISK_HEADROOM_BYTES,
-/// and at most the volume. `--cache-max` may only lower it. A disk with
-/// less room than twice the unshipped budget is refused: writes there
-/// could fill it.
-fn cache_bound(cache_path: &Path, volume: u64, asked: Option<u64>) -> Result<u64, String> {
-    use fpac_format::limits::UNSHIPPED_BYTES_MAX;
+/// disk has free at the mount (`cache_bound_for`).
+fn cache_bound(cache_path: &Path, volume: u64, asked: Option<u64>, unshipped: u64) -> Result<u64, String> {
     let free = disk_free(cache_path).map_err(|e| format!("the cache's disk: {e}"))?;
-    let bound = free.saturating_sub(UNSHIPPED_BYTES_MAX + CACHE_DISK_HEADROOM_BYTES).min(volume);
-    if bound < 2 * UNSHIPPED_BYTES_MAX && asked.is_none() {
-        return Err(format!("the cache's disk has {free} bytes free: the cache needs {} at least", 3 * UNSHIPPED_BYTES_MAX + CACHE_DISK_HEADROOM_BYTES));
+    cache_bound_for(free, volume, asked, unshipped)
+}
+
+/// The cache's bound for `free` bytes free on its disk: less the shadow
+/// file's worst case (the mount's unshipped budget, `unshipped`) and
+/// CACHE_DISK_HEADROOM_BYTES, and at most the volume. `--cache-max`
+/// (`asked`) may only lower it. A disk with less room than twice the
+/// unshipped budget is refused: writes there could fill it. A lower
+/// budget (`--unshipped-max`) asks that much less room.
+fn cache_bound_for(free: u64, volume: u64, asked: Option<u64>, unshipped: u64) -> Result<u64, String> {
+    let bound = free.saturating_sub(unshipped + CACHE_DISK_HEADROOM_BYTES).min(volume);
+    if bound < 2 * unshipped && asked.is_none() {
+        return Err(format!("the cache's disk has {free} bytes free: the cache needs {} at least", 3 * unshipped + CACHE_DISK_HEADROOM_BYTES));
     }
     Ok(asked.map_or(bound, |a| a.min(bound)) / EXTENT_BYTES as u64 * EXTENT_BYTES as u64)
 }
@@ -624,7 +659,7 @@ fn room_watcher(disk: Arc<Disk>, cache_path: PathBuf, t0: Instant) {
 }
 
 /// `remote`: the host and port it reaches the remote by.
-fn mount(dir: &Path, remote: (&str, u16), state: &Path, cache_path: &Path, cache_max: Option<u64>, key: Option<[u8; 32]>, read_only: bool) -> Result<(), String> {
+fn mount(dir: &Path, remote: (&str, u16), state: &Path, cache_path: &Path, (cache_max, unshipped_max): (Option<u64>, Option<u64>), key: Option<[u8; 32]>, read_only: bool) -> Result<(), String> {
     let (host, port) = remote;
     let t0 = Instant::now();
     let signals = block_signals();
@@ -641,7 +676,14 @@ fn mount(dir: &Path, remote: (&str, u16), state: &Path, cache_path: &Path, cache
     // before the cache or the FUSE file is touched
     let _claim = claim(state, cache_path)?;
     let Opened { mut store, volume, disk: disk_name, fresh, packs, rounds } = open_store(host, port, key)?;
-    event(t0, "opened", json!({ "disk": disk_name, "epoch": store.epoch(), "volume_bytes": volume, "new": fresh, "replayed": store.opened().replayed, "extents_mapped": store.opened().extents_mapped, "pages": store.opened().pages, "rounds": rounds, "memory_locked": locked, "writeback_set": writeback, "sealed": store.sealed(), "read_only": read_only }));
+    // a read-only mount writes nothing: none of its cache's disk is held
+    // for unshipped writes, so it asks the least room (one cut's budget)
+    let unshipped_max = unshipped_max.or(read_only.then_some(fpac_format::limits::UNSHIPPED_BYTES_MIN));
+    if let Some(bytes) = unshipped_max {
+        store.set_unshipped_max(bytes);
+    }
+    let store_unshipped = store.unshipped_max_bytes();
+    event(t0, "opened", json!({ "disk": disk_name, "epoch": store.epoch(), "volume_bytes": volume, "new": fresh, "replayed": store.opened().replayed, "extents_mapped": store.opened().extents_mapped, "pages": store.opened().pages, "rounds": rounds, "memory_locked": locked, "writeback_set": writeback, "sealed": store.sealed(), "read_only": read_only, "unshipped_max_bytes": store_unshipped }));
     if read_only && fresh {
         return Err("a read-only mount of a disk with nothing shipped".into());
     }
@@ -652,7 +694,7 @@ fn mount(dir: &Path, remote: (&str, u16), state: &Path, cache_path: &Path, cache
     // trusted (docs/encryption.md)
     let cache_seal = key.map(|k| (Arc::new(fpac_format::Sealer::new(&k, &disk_name)), store.epoch()));
     let cache = FileCache::create(cache_path, volume, cache_seal).map_err(|e| format!("the cache file: {e}"))?;
-    let bound = cache_bound(cache_path, volume, cache_max)?;
+    let bound = cache_bound(cache_path, volume, cache_max, store_unshipped)?;
     event(t0, "cache", json!({ "bound_bytes": bound, "asked_bytes": cache_max }));
     let disk = Arc::new(Disk::new(store, cache, host, port, bound).map_err(|e| format!("the cache file: {e}"))?);
     disk.read_only.store(read_only, Ordering::SeqCst);
@@ -784,6 +826,40 @@ mod tests {
         disk.read_at(extent * E, &mut b).unwrap();
         assert!(b.iter().all(|x| *x == b[0]), "extent {extent} reads as one write");
         b[0]
+    }
+
+    /// Goal: a mount's room rule (`cache_bound_for`) asks for its own
+    /// unshipped budget: with the format's 4 GiB a cache's disk needs 14 GiB
+    /// free (three budgets and the headroom), with a lowered one
+    /// (`--unshipped-max`) that much less, and with less it is refused;
+    /// `--cache-max` lowers the bound and skips the floor, as before.
+    #[test]
+    fn a_lower_unshipped_budget_asks_less_room() {
+        use fpac_format::limits::{UNSHIPPED_BYTES_MAX, UNSHIPPED_BYTES_MIN};
+        let gib = 1u64 << 30;
+        let volume = 20 * gib;
+        let full = 3 * UNSHIPPED_BYTES_MAX + CACHE_DISK_HEADROOM_BYTES;
+        assert_eq!(cache_bound_for(full, volume, None, UNSHIPPED_BYTES_MAX), Ok(2 * UNSHIPPED_BYTES_MAX));
+        assert!(cache_bound_for(full - gib, volume, None, UNSHIPPED_BYTES_MAX).unwrap_err().contains("at least"));
+        // 512 MiB unshipped: 3.5 GiB free is enough, where 14 GiB was asked
+        let low = 512 << 20;
+        let low_full = 3 * low + CACHE_DISK_HEADROOM_BYTES;
+        assert_eq!(cache_bound_for(low_full, volume, None, low), Ok(2 * low));
+        assert!(cache_bound_for(low_full, volume, None, UNSHIPPED_BYTES_MAX).is_err(), "the format's budget, the same room: refused");
+        assert!(cache_bound_for(low_full - gib, volume, None, low).is_err());
+        assert_eq!(cache_bound_for(low_full, volume, Some(gib / 2), low), Ok(gib / 2), "--cache-max lowers it");
+        // the flag's range: one cut to the format's
+        assert_eq!(unshipped_budget(&UNSHIPPED_BYTES_MIN.to_string()), Ok(UNSHIPPED_BYTES_MIN));
+        assert_eq!(unshipped_budget(&UNSHIPPED_BYTES_MAX.to_string()), Ok(UNSHIPPED_BYTES_MAX));
+        for bad in [(UNSHIPPED_BYTES_MIN - 1).to_string(), (UNSHIPPED_BYTES_MAX + 1).to_string(), "512M".into(), String::new()] {
+            assert!(unshipped_budget(&bad).is_err(), "{bad:?}");
+        }
+        // as a mount reads its arguments: absent is the format's, named
+        // with no value is refused (Codex)
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(unshipped_flag(&args(&["fpac", "mount", "--dir", "/data"])), Ok(None));
+        assert_eq!(unshipped_flag(&args(&["fpac", "mount", "--unshipped-max", "268435456"])), Ok(Some(256 << 20)));
+        assert!(unshipped_flag(&args(&["fpac", "mount", "--dir", "/data", "--unshipped-max"])).is_err(), "no value: refused");
     }
 
     /// Goal (Codex on v0.1.2): a mount that names a state directory or a

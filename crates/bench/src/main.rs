@@ -12,6 +12,7 @@
 //! fpac-bench exec <argv…> | destroy               the running Cloudflare container, for debugging
 //! fpac-bench lives --place krun|cloudflare [--write]       a new disk across two lives, checked
 //! fpac-bench read-only --place krun|cloudflare [--write]   read-only mounts between lives: a clean head read, a crash's refused, nothing changed
+//! fpac-bench low-budget --place krun|cloudflare [--write]  a mount with `--unshipped-max` and `--cache-max` far under the defaults: 1 GiB written at the shipping rate, a clean sleep, every byte there next life
 //! fpac-bench crash --place krun|cloudflare [--rounds n] [--write]  guests killed mid-write, each next life checked
 //! fpac-bench wake --place krun|cloudflare [--gb n] [--wakes n] [--write]  a disk of n GB woken on fresh guests
 //! fpac-bench deploy                                the stand-in Worker, its bucket, its image
@@ -323,6 +324,7 @@ fn disk_scenario(scenario: &str, place: &str, args: &[String]) -> Result<Value, 
     let r = match scenario {
         "lives" => disk::smoke(p.as_mut()),
         "read-only" => disk::read_only(p.as_mut()),
+        "low-budget" => disk::low_budget(p.as_mut()),
         "crash" => disk::crash(p.as_mut(), flag(args, "--rounds").and_then(|r| r.parse().ok()).unwrap_or(50)),
         "tools" => disk::tools(p.as_mut()),
         // the cleaner (docs/design.md, The cleaner): a Cloudflare disk is
@@ -765,7 +767,7 @@ fn main() {
         (Some("path"), "krun") => krun_path(),
         (Some("path"), "cloudflare") => cf_path(),
         (Some("rangecheck"), p) => rangecheck(p, &args),
-        (Some(s @ ("lives" | "read-only" | "crash" | "wake" | "tools" | "thrash" | "npm" | "aead" | "clean" | "room" | "full")), place @ ("krun" | "cloudflare")) => disk_scenario(s, place, &args),
+        (Some(s @ ("lives" | "read-only" | "low-budget" | "crash" | "wake" | "tools" | "thrash" | "npm" | "aead" | "clean" | "room" | "full")), place @ ("krun" | "cloudflare")) => disk_scenario(s, place, &args),
         // A command in the running Cloudflare container, for debugging a run.
         (Some("exec"), _) => Config::load().and_then(|c| {
             let key = net::Key::load_or_make(&c.driver_key_file);

@@ -263,6 +263,10 @@ pub struct Store {
     /// Segments cut and not yet built, in order, and the extents they name.
     planned: BTreeMap<u64, Planned>,
     planned_extents: u64,
+    /// What may be written and not yet landed, in extents: the format's
+    /// `UNSHIPPED_EXTENTS_MAX`, or less as its mount asked
+    /// (`set_unshipped_max`).
+    unshipped_max: u64,
     /// The segment taken from `planned` and being built outside the
     /// disk's lock (`build_take`), at most one.
     building: Option<u64>,
@@ -357,6 +361,7 @@ impl Store {
             dirty: 0,
             planned: BTreeMap::new(),
             planned_extents: 0,
+            unshipped_max: UNSHIPPED_EXTENTS_MAX,
             building: None,
             shipping_extents: 0,
             shadows: BTreeSet::new(),
@@ -782,7 +787,21 @@ impl Store {
 
     /// Whether a write that is not to a dirty extent must wait.
     fn full(&self) -> bool {
-        self.dirty >= DIRTY_EXTENTS_MAX || self.unshipped_extents() >= UNSHIPPED_EXTENTS_MAX
+        self.dirty >= DIRTY_EXTENTS_MAX || self.unshipped_extents() >= self.unshipped_max
+    }
+
+    /// Lowers this life's unshipped budget to `bytes` (a mount's
+    /// `--unshipped-max`): writes wait once that much is unlanded. Within
+    /// `UNSHIPPED_BYTES_MIN..=UNSHIPPED_BYTES_MAX` (the caller's to check),
+    /// rounded down to whole extents.
+    pub fn set_unshipped_max(&mut self, bytes: u64) {
+        assert!((UNSHIPPED_BYTES_MIN..=UNSHIPPED_BYTES_MAX).contains(&bytes), "an unshipped budget holds a cut and is the format's at most");
+        self.unshipped_max = bytes / u64::from(EXTENT_BYTES);
+    }
+
+    /// This life's unshipped budget, in bytes.
+    pub fn unshipped_max_bytes(&self) -> u64 {
+        self.unshipped_max * u64::from(EXTENT_BYTES)
     }
 
     /// Before the cache's bytes for `extent` change: a frozen extent's

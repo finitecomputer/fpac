@@ -300,9 +300,19 @@ mount that is the mount's own rule. When another writer takes room, the
 bound falls by as much, and clean extents leave at once, their holes
 punched, ROOM_DROP_BATCH under each hold of the lock. When room comes
 back, the bound rises again, up to the mount's. It never falls under
-CACHE_FLOOR_BYTES, the unshipped budget and the next pack: unshipped
-extents cannot leave, and the boot's are the next wake's. Under that
-floor, the other writer meets a full disk, as it would on any disk.
+its floor, the unshipped budget and the next pack: unshipped extents
+cannot leave, and the boot's are the next wake's. Under that floor, the
+other writer meets a full disk, as it would on any disk.
+
+**A lower unshipped budget** (`fpac mount --unshipped-max <bytes>`, from
+one cut's 256 MiB to the format's 4 GiB) is for a writer that streams
+rather than bursts: a platform's copy onto a new disk. Writes wait once
+that much is unlanded, so they go at the shipping rate sooner, and the
+cache's disk needs that much less room: the mount asks for three budgets
+and the headroom free, 3.5 GiB at 512 MiB where 14 GiB is the default,
+and its reserve and floor fall with it. A read-only mount writes
+nothing, so it takes one cut's budget unless told otherwise, and asks
+2.75 GiB of room.
 
 **A full disk.** The daemon's acknowledged extents are already in the
 cache file, so a full disk loses none of them, shipped or not. A write
@@ -469,9 +479,9 @@ them together. Those already in code are marked with their file.
 | `EXTENT_BYTES` | 64 KiB | The unit fetched, shipped and checked (`format/limits.rs`, as the rest below) |
 | `SEGMENT_BYTES_TARGET`, `SEGMENT_BYTES_MAX` | 8 MiB, 64 MiB | A put costs about the same to 8 MiB; a bigger cut is a group of segments |
 | `DIRTY_BYTES_MAX` | 256 MiB | Written and not yet cut: one cut's size. A cut takes all of it at one instant (a subset would reorder ext4's writes), naming it only; past it a write asks for a cut at once |
-| `UNSHIPPED_BYTES_MAX` | 4 GiB | Written and not yet landed, held in the cache file: a burst this large goes at the local disk's speed. Section 10's 4 GiB line; it bounds a crash's loss during a burst and a sleep's flush (The sleep, above) |
+| `UNSHIPPED_BYTES_MAX` | 4 GiB | Written and not yet landed, held in the cache file: a burst this large goes at the local disk's speed. Section 10's 4 GiB line; it bounds a crash's loss during a burst and a sleep's flush (The sleep, above). A mount may lower it to `UNSHIPPED_BYTES_MIN`, one cut (`--unshipped-max`) |
 | The cache's bound | the disk's free room at the mount, less 4 GiB and 2 GiB; then what it holds plus what is free, less the same | Past it, clean extents leave (S3-FIFO); `CACHE_DISK_HEADROOM_BYTES` (2 GiB) is left for everything else on the container's disk, read each `ROOM_MS` (1 s) (`fpac/src/disk.rs`, `room_bound`) |
-| `CACHE_FLOOR_BYTES` | 4 GiB and 96 MiB | The bound never falls under the unshipped budget and the next pack (`fpac/src/disk.rs`) |
+| The cache's floor | 4 GiB and 96 MiB | The bound never falls under the unshipped budget and the next pack (`fpac/src/disk.rs`, `room_bound`); a mount's `--unshipped-max` lowers it with its budget |
 | `AHEAD_EXTENTS_MAX`, `AHEAD_PIECE_EXTENTS` | 64 MiB, 4 MiB | A sequential read's window and one get of it; four parallel gets of 50 MiB reached 176-194 MB/s on Cloudflare in P5 (`format/limits.rs`) |
 | `STREAMS_MAX`, `AHEAD_FETCHES`, `AHEAD_WINDOWS_MAX` | 8, 8, 4 | Scans followed, connections per window, windows in flight (`fpac/src/disk.rs`) |
 | `CRASH_PACK_EXTENTS` | 128 (8 MiB) | A periodic checkpoint's crash pack: about $0.0024 an hour of activity in egress (`store/src/lib.rs`) |

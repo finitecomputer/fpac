@@ -607,16 +607,55 @@ pub fn read_only(p: &mut dyn Place) -> Result<Value, String> {
     p.kill()?;
     let refused = write.contains("Read-only file system") && !write.contains("code=0");
     let same = head2 == head1 && objects2.len() == objects1.len();
+    // a read-only mount asks the least room: one cut's unshipped budget
+    let least_room = m2["opened"]["unshipped_max_bytes"] == 256u64 << 20;
     let crash_refused = refused4.contains("Read-only file system") && !refused4.contains("\"fpac\":\"mounted\"");
     let crash_same = head4 == head3 && objects4.len() == objects3.len();
-    let ok = check_code == 0 && whole(&check) && refused && same && s2["flushed"].is_null() && check3_code == 0 && whole(&check3) && check3.contains("none-written") && check3.contains("marked") && shipped3 && crash_refused && crash_same && check5_code == 0 && whole(&check5) && check5.contains("crash-file-ok");
+    let ok = check_code == 0 && whole(&check) && refused && same && least_room && s2["flushed"].is_null() && check3_code == 0 && whole(&check3) && check3.contains("none-written") && check3.contains("marked") && shipped3 && crash_refused && crash_same && check5_code == 0 && whole(&check5) && check5.contains("crash-file-ok");
     Ok(json!({
         "what": p.what(), "ok": ok,
         "life1": { "start": st1, "mount": m1, "sleep": s1, "head": head1, "objects": objects1.len() },
-        "read_only": { "start": st2, "mount": m2, "check": check, "check_code": check_code, "write": write, "refused": refused, "sleep": s2, "head": head2, "objects": objects2.len(), "head_and_objects_unchanged": same },
+        "read_only": { "start": st2, "mount": m2, "least_room": least_room, "check": check, "check_code": check_code, "write": write, "refused": refused, "sleep": s2, "head": head2, "objects": objects2.len(), "head_and_objects_unchanged": same },
         "life3_crashed": { "start": st3, "mount": m3, "check": check3, "check_code": check3_code, "shipped_before_the_kill": shipped3, "head": head3, "objects": objects3.len() },
         "read_only_of_the_crash": { "start": st4, "refused": crash_refused, "log": refused4.chars().rev().take(1500).collect::<String>().chars().rev().collect::<String>(), "head": head4, "objects": objects4.len(), "head_and_objects_unchanged": crash_same },
         "life5": { "start": st5, "mount": m5, "check": check5, "check_code": check5_code, "sleep": s5 },
+    }))
+}
+
+/// A mount's unshipped budget lowered to one cut (`--unshipped-max`,
+/// 256 MiB) and its cache to 512 MiB (`--cache-max`), far under the
+/// defaults' 4 GiB and the disk's room: a writer that streams, as a
+/// platform's copy onto a new disk does. 1 GiB written goes in at the
+/// shipping rate (writes wait, none fails), its sleep is clean, and the
+/// next life, mounted as any, finds every byte.
+pub fn low_budget(p: &mut dyn Place) -> Result<Value, String> {
+    const UNSHIPPED: u64 = 256 << 20;
+    const WRITE_GIB: &str = r#"set -e
+mkdir -p /data/low
+for i in $(seq 1 128); do head -c 8388608 /dev/urandom > /data/low/f$i; done
+sha256sum /data/low/f* > /data/low.sha256
+sync
+echo written"#;
+    let st1 = p.start()?;
+    let m1 = mount_with(p, &format!("--unshipped-max {UNSHIPPED} --cache-max {}", 512u64 << 20))?;
+    let t0 = Instant::now();
+    let (code, out) = p.sh(WRITE_GIB)?;
+    let write_ms = t0.elapsed().as_millis() as u64;
+    let before_sleep = status(p);
+    let s1 = sleep(p)?;
+    p.kill()?;
+    let st2 = p.start()?;
+    let m2 = mount(p)?;
+    let (check_code, check) = p.sh("cd /data && sha256sum -c --quiet low.sha256 && echo low-ok")?;
+    let s2 = sleep(p)?;
+    p.kill()?;
+    let budget = m1["opened"]["unshipped_max_bytes"].as_u64();
+    let clean = |s: &Value| s["flushed"].is_object() && s["flushed"]["error"].is_null() && s["exit"].is_object();
+    let ok = code == 0 && out.contains("written") && budget == Some(UNSHIPPED) && clean(&s1) && check_code == 0 && check.contains("low-ok") && clean(&s2);
+    Ok(json!({
+        "what": p.what(), "ok": ok,
+        "life1": { "start": st1, "mount": m1, "budget": budget, "write_ms": write_ms, "write": out, "status_before_sleep": before_sleep, "sleep": s1 },
+        "life2": { "start": st2, "mount": m2, "check": check, "check_code": check_code, "sleep": s2 },
     }))
 }
 

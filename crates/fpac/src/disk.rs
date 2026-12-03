@@ -15,7 +15,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use fpac_device::serve::{Backing, BackingError};
-use fpac_format::limits::{AHEAD_EXTENTS_MAX, AHEAD_PIECE_EXTENTS, DIRTY_EXTENTS_MAX, EXTENT_BYTES, FETCH_TRIES_MAX, PACK_BYTES_MAX, UNSHIPPED_BYTES_MAX};
+use fpac_format::limits::{AHEAD_EXTENTS_MAX, AHEAD_PIECE_EXTENTS, DIRTY_EXTENTS_MAX, EXTENT_BYTES, FETCH_TRIES_MAX, PACK_BYTES_MAX};
 use fpac_remote::{Remote, RemoteError};
 use fpac_format::{PageRef, Place, Sealer};
 use fpac_store::evict::{Evictor, Taken, Verdict};
@@ -47,10 +47,6 @@ const AHEAD_WINDOWS_MAX: usize = 4;
 /// What the cache's disk keeps free beyond the shadow's worst case, for
 /// everything else on it (local scratch, the guest's own files).
 pub const CACHE_DISK_HEADROOM_BYTES: u64 = 2 << 30;
-/// The cache's bound never falls under this while it gives room back:
-/// the unshipped budget (unshipped extents cannot leave) and the next
-/// pack's extents (the boot's, kept for the next wake).
-pub const CACHE_FLOOR_BYTES: u64 = UNSHIPPED_BYTES_MAX + PACK_BYTES_MAX;
 /// A full cache disk is said in the log at most this often.
 const NO_SPACE_LOG_MS: u64 = 10_000;
 /// Extents dropped under one hold of the lock while giving room back, so
@@ -59,14 +55,17 @@ const ROOM_DROP_BATCH: usize = 1024;
 
 /// The cache's bound, in extents, for the room its disk has now
 /// (docs/design.md, The cache): what the cache holds plus what is free,
-/// less what the shadow file may still take (the unshipped budget less
-/// what it holds) and CACHE_DISK_HEADROOM_BYTES; never under the floor
-/// (CACHE_FLOOR_BYTES), never over `ceiling`, the bound the mount set.
-/// At the mount (nothing cached) this is the mount's own rule.
-pub fn room_bound(free_bytes: u64, cached_extents: u64, shadow_bytes: u64, ceiling: u64) -> u64 {
+/// less what the shadow file may still take (the unshipped budget,
+/// `unshipped_bytes`, less what it holds) and CACHE_DISK_HEADROOM_BYTES;
+/// never under the floor (that budget, since unshipped extents cannot
+/// leave, and the next pack's extents, the boot's, kept for the next
+/// wake), never over
+/// `ceiling`, the bound the mount set. At the mount (nothing cached) this
+/// is the mount's own rule.
+pub fn room_bound(free_bytes: u64, cached_extents: u64, shadow_bytes: u64, ceiling: u64, unshipped_bytes: u64) -> u64 {
     let e = u64::from(EXTENT_BYTES);
-    let floor = (CACHE_FLOOR_BYTES / e).min(ceiling);
-    let reserve = UNSHIPPED_BYTES_MAX.saturating_sub(shadow_bytes) + CACHE_DISK_HEADROOM_BYTES;
+    let floor = ((unshipped_bytes + PACK_BYTES_MAX) / e).min(ceiling);
+    let reserve = unshipped_bytes.saturating_sub(shadow_bytes) + CACHE_DISK_HEADROOM_BYTES;
     ((cached_extents * e).saturating_add(free_bytes).saturating_sub(reserve) / e).clamp(floor, ceiling)
 }
 
@@ -517,12 +516,12 @@ impl Disk {
     /// room back. The bound rises again as room comes back. Answers the
     /// bound, in extents.
     pub fn give_room(&self, free_bytes: u64) -> Result<usize, StoreError> {
-        let (cached, shadow) = {
+        let (cached, shadow, unshipped) = {
             let inner = self.inner.lock().unwrap();
-            (inner.store.cached_extents(), inner.cache.shadow_bytes())
+            (inner.store.cached_extents(), inner.cache.shadow_bytes(), inner.store.unshipped_max_bytes())
         };
         let ceiling = self.cache_ceiling as u64;
-        let bound = usize::try_from(room_bound(free_bytes, cached as u64, shadow, ceiling)).expect("at most the ceiling");
+        let bound = usize::try_from(room_bound(free_bytes, cached as u64, shadow, ceiling, unshipped)).expect("at most the ceiling");
         let mut now = cached;
         // Bounded: each turn drops a batch, or ends when none can go.
         while now > bound {
@@ -993,29 +992,35 @@ pub fn pool<T: Send, R: Send>(jobs: Vec<T>, workers: usize, f: impl Fn(T) -> R +
 mod tests {
     #[test]
     fn the_cache_gives_room_back_down_to_its_floor_and_takes_it_again() {
-        use super::{room_bound, CACHE_DISK_HEADROOM_BYTES, CACHE_FLOOR_BYTES};
-        use fpac_format::limits::{EXTENT_BYTES, UNSHIPPED_BYTES_MAX};
+        use super::{room_bound, CACHE_DISK_HEADROOM_BYTES};
+        use fpac_format::limits::{EXTENT_BYTES, PACK_BYTES_MAX, UNSHIPPED_BYTES_MAX};
         let e = u64::from(EXTENT_BYTES);
         let gib = 1u64 << 30;
         let reserve = UNSHIPPED_BYTES_MAX + CACHE_DISK_HEADROOM_BYTES;
         let ceiling = 10 * gib / e;
         // at the mount, nothing cached: the mount's rule (free less the
         // shadow's worst case and the headroom), at most the ceiling
-        assert_eq!(room_bound(12 * gib, 0, 0, ceiling), (12 * gib - reserve) / e);
-        assert_eq!(room_bound(40 * gib, 0, 0, ceiling), ceiling);
+        assert_eq!(room_bound(12 * gib, 0, 0, ceiling, UNSHIPPED_BYTES_MAX), (12 * gib - reserve) / e);
+        assert_eq!(room_bound(40 * gib, 0, 0, ceiling, UNSHIPPED_BYTES_MAX), ceiling);
         // a full cache with its reserve free keeps its bound
-        assert_eq!(room_bound(reserve, ceiling, 0, ceiling), ceiling);
+        assert_eq!(room_bound(reserve, ceiling, 0, ceiling, UNSHIPPED_BYTES_MAX), ceiling);
         // a writer beside it takes 3 GiB: the cache gives 3 GiB back
-        assert_eq!(room_bound(reserve - 3 * gib, ceiling, 0, ceiling), ceiling - 3 * gib / e);
+        assert_eq!(room_bound(reserve - 3 * gib, ceiling, 0, ceiling, UNSHIPPED_BYTES_MAX), ceiling - 3 * gib / e);
         // and never goes under its floor, however little is free
-        assert_eq!(room_bound(0, ceiling, 0, ceiling), CACHE_FLOOR_BYTES / e);
+        assert_eq!(room_bound(0, ceiling, 0, ceiling, UNSHIPPED_BYTES_MAX), (UNSHIPPED_BYTES_MAX + PACK_BYTES_MAX) / e);
         // a floor above a lower ceiling (`--cache-max`) is the ceiling
-        assert_eq!(room_bound(0, gib / e, 0, gib / e), gib / e);
+        assert_eq!(room_bound(0, gib / e, 0, gib / e, UNSHIPPED_BYTES_MAX), gib / e);
         // what the shadow holds is already off the free room
-        assert_eq!(room_bound(reserve - gib, ceiling, gib, ceiling), ceiling);
+        assert_eq!(room_bound(reserve - gib, ceiling, gib, ceiling, UNSHIPPED_BYTES_MAX), ceiling);
         // the room back: the bound rises again, to the ceiling at most
-        assert_eq!(room_bound(reserve + gib, ceiling - 3 * gib / e, 0, ceiling), ceiling - 2 * gib / e);
-        assert_eq!(room_bound(u64::MAX, ceiling, 0, ceiling), ceiling);
+        assert_eq!(room_bound(reserve + gib, ceiling - 3 * gib / e, 0, ceiling, UNSHIPPED_BYTES_MAX), ceiling - 2 * gib / e);
+        assert_eq!(room_bound(u64::MAX, ceiling, 0, ceiling, UNSHIPPED_BYTES_MAX), ceiling);
+        // a mount that lowered its unshipped budget (`--unshipped-max`)
+        // reserves that much less, and its floor is that much lower
+        let low = 512 << 20;
+        assert_eq!(room_bound(4 * gib, 0, 0, ceiling, low), (4 * gib - low - CACHE_DISK_HEADROOM_BYTES) / e);
+        assert_eq!(room_bound(0, 0, 0, ceiling, low), (low + PACK_BYTES_MAX) / e, "no room at all: its own floor");
+        assert_eq!(room_bound(0, ceiling, 0, ceiling, low), (10 * gib - low - CACHE_DISK_HEADROOM_BYTES) / e, "what it holds is room it may give back");
     }
 
     use super::*;
